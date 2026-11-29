@@ -21,6 +21,8 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.OffsetDateTime;
 import java.util.Set;
 
 /**
@@ -109,7 +111,41 @@ final class SqlserverBulkCopyProxy implements AutoCloseable {
                                 case "getScale":
                                     return data.getScale((Integer) args[0]);
                                 case "getRowData":
-                                    return data.getRowData();
+                                    Object[] original = data.getRowData();
+                                    Object[] values = original;
+                                    for (int index = 0; index < values.length; index++) {
+                                        if (values[index] instanceof OffsetDateTime
+                                                && data.getColumnType(index + 1) == -155) {
+                                            OffsetDateTime value = (OffsetDateTime) values[index];
+                                            int offsetSeconds = value.getOffset().getTotalSeconds();
+                                            if (offsetSeconds % 60 != 0
+                                                    || Math.abs(offsetSeconds) > 14 * 60 * 60) {
+                                                throw new SQLException(
+                                                        "SQL Server datetimeoffset requires a whole-minute offset within 14 hours",
+                                                        "22007");
+                                            }
+                                            if (values == original) {
+                                                values = original.clone();
+                                            }
+                                            Class<?> offsetType =
+                                                    Class.forName(
+                                                            "microsoft.sql.DateTimeOffset",
+                                                            true,
+                                                            driverClassLoader);
+                                            values[index] =
+                                                    offsetType
+                                                            .getMethod(
+                                                                    "valueOf",
+                                                                    Timestamp.class,
+                                                                    int.class)
+                                                            .invoke(
+                                                                    null,
+                                                                    Timestamp.from(
+                                                                            value.toInstant()),
+                                                                    offsetSeconds / 60);
+                                        }
+                                    }
+                                    return values;
                                 case "next":
                                     return data.next();
                                 case "toString":

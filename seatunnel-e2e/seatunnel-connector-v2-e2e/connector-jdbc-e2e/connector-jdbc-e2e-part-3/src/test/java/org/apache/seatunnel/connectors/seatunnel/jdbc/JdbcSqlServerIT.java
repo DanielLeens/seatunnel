@@ -215,12 +215,15 @@ public class JdbcSqlServerIT extends AbstractJdbcIT {
     @TestTemplate
     public void testSqlServerBulkCopyWritesByColumnName(TestContainer container) throws Exception {
         Map<Integer, String> originalTimes = new LinkedHashMap<>();
+        Map<Integer, String> originalOffsets = new LinkedHashMap<>();
         try (Statement statement = connection.createStatement();
                 ResultSet rows =
                         statement.executeQuery(
-                                "SELECT INT_IDENTITY_TEST, CAST(TIME_TEST AS VARCHAR(16)) FROM dbo.source")) {
+                                "SELECT INT_IDENTITY_TEST, CAST(TIME_TEST AS VARCHAR(16)), "
+                                        + "CAST(DATETIMEOFFSET_TEST AS VARCHAR(40)) FROM dbo.source")) {
             while (rows.next()) {
                 originalTimes.put(rows.getInt(1), rows.getString(2));
+                originalOffsets.put(rows.getInt(1), rows.getString(3));
             }
         }
         super.clearTable(SQLSERVER_SCHEMA, "test_copy_sink");
@@ -229,6 +232,11 @@ public class JdbcSqlServerIT extends AbstractJdbcIT {
             try (Statement statement = connection.createStatement()) {
                 statement.executeUpdate(
                         "UPDATE dbo.source SET TIME_TEST = CAST('03:04:05.1234567' AS TIME(7))");
+                statement.executeUpdate(
+                        "UPDATE dbo.source SET DATETIMEOFFSET_TEST = CASE INT_IDENTITY_TEST "
+                                + "WHEN 2 THEN CAST('2026-06-02 03:04:05.0000001 -07:00' AS DATETIMEOFFSET(7)) "
+                                + "WHEN 3 THEN CAST('2026-01-02 23:59:59.9999999 +00:00' AS DATETIMEOFFSET(7)) "
+                                + "WHEN 4 THEN NULL ELSE DATETIMEOFFSET_TEST END");
                 connection.commit();
             }
             Container.ExecResult result =
@@ -282,10 +290,12 @@ public class JdbcSqlServerIT extends AbstractJdbcIT {
             // CAST avoids losing fractions through java.sql.Time and isolates other templates.
             try (PreparedStatement restore =
                     connection.prepareStatement(
-                            "UPDATE dbo.source SET TIME_TEST = CAST(? AS TIME(7)) WHERE INT_IDENTITY_TEST = ?")) {
+                            "UPDATE dbo.source SET TIME_TEST = CAST(? AS TIME(7)), "
+                                    + "DATETIMEOFFSET_TEST = CAST(? AS DATETIMEOFFSET(7)) WHERE INT_IDENTITY_TEST = ?")) {
                 for (Map.Entry<Integer, String> original : originalTimes.entrySet()) {
                     restore.setString(1, original.getValue());
-                    restore.setInt(2, original.getKey());
+                    restore.setString(2, originalOffsets.get(original.getKey()));
+                    restore.setInt(3, original.getKey());
                     restore.addBatch();
                 }
                 restore.executeBatch();

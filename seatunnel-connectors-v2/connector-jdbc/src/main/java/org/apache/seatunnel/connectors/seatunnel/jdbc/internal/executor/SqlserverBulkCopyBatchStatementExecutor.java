@@ -74,7 +74,7 @@ public class SqlserverBulkCopyBatchStatementExecutor
     /**
      * Buffers an INSERT after adapting SeaTunnel local temporal values to JDBC value types.
      *
-     * <p>OffsetDateTime values remain unchanged and use JDBC TIMESTAMP_WITH_TIMEZONE metadata.
+     * <p>OffsetDateTime values remain buffered until the driver adapts them.
      */
     @Override
     public void addToBatch(SeaTunnelRow record) throws SQLException {
@@ -145,8 +145,8 @@ public class SqlserverBulkCopyBatchStatementExecutor
     /**
      * Copies selected destination metadata before closing the discovery statement and result set.
      *
-     * <p>Precision and scale remain destination-owned; TIMESTAMP_TZ uses the JDBC 4.2 type matching
-     * SeaTunnel's OffsetDateTime values instead of the vendor-specific value-object type.
+     * <p>Precision and scale remain destination-owned. Other offset targets retain JDBC 4.2
+     * metadata.
      */
     private List<ColumnMetadata> readColumnMetadata() throws SQLException {
         String selectedColumns =
@@ -162,10 +162,9 @@ public class SqlserverBulkCopyBatchStatementExecutor
                 snapshots.add(
                         new ColumnMetadata(
                                 sourceMetadata.getColumnName(index),
-                                // The vendor DATETIMEOFFSET code requires a vendor value object.
-                                // SeaTunnel supplies OffsetDateTime, whose JDBC 4.2 code is 2014.
                                 columns.get(index - 1).getDataType().getSqlType()
-                                                == SqlType.TIMESTAMP_TZ
+                                                        == SqlType.TIMESTAMP_TZ
+                                                && sourceMetadata.getColumnType(index) != -155
                                         ? Types.TIMESTAMP_WITH_TIMEZONE
                                         : sourceMetadata.getColumnType(index),
                                 sourceMetadata.getPrecision(index),
