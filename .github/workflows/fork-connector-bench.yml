@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        connector: [doris]
+        connector: [es]
     env:
       CONNECTOR: ${{ matrix.connector }}
     steps:
@@ -71,6 +71,47 @@ jobs:
           line = '        Request request = new Request("POST", "/_bulk");'
           assert source.count(line) == 1
           path.write_text(source.replace(line, line + '\n        request.addParameter("filter_path", "errors,took,items.*.error");'))
+          from pathlib import Path
+          root = Path('seatunnel-connectors-v2/connector-elasticsearch')
+          writer = next(root.rglob('ElasticsearchSinkWriter.java'))
+          text = writer.read_text()
+          text = text.replace('import java.util.List;', 'import java.util.List;\nimport java.util.StringJoiner;')
+          old = 'String requestBody = String.join("\\n", requestEsList) + "\\n";'
+          assert text.count(old) == 1
+          writer.write_text(text.replace(old,
+              'StringJoiner payload = new StringJoiner("\\n", "", "\\n");\n'
+              '                            requestEsList.forEach(payload::add);\n'
+              '                            String requestBody = payload.toString();'))
+          serializer = next(root.rglob('ElasticsearchRowSerializer.java'))
+          text = serializer.read_text().replace(
+              'import org.apache.seatunnel.connectors.seatunnel.elasticsearch.serialize.index.IndexSerializerFactory;',
+              'import org.apache.seatunnel.connectors.seatunnel.elasticsearch.serialize.index.IndexSerializerFactory;\n'
+              'import org.apache.seatunnel.connectors.seatunnel.elasticsearch.serialize.index.impl.FixedValueIndexSerializer;')
+          text = text.replace('    private final Function<SeaTunnelRow, String> keyExtractor;',
+              '    private final Function<SeaTunnelRow, String> keyExtractor;\n'
+              '    private final String fixedIndexHeader;')
+          text = text.replace('        this.vectorizationFields = vectorizationFields;', """
+                  if (indexSerializer instanceof FixedValueIndexSerializer) {
+                      Map<String, String> metadata = new HashMap<>(2);
+                      metadata.put("_index", indexInfo.getIndex());
+                      indexTypeSerializer.fillType(metadata);
+                      try {
+                          fixedIndexHeader =
+                                  "{ \\"index\\" :" + objectMapper.writeValueAsString(metadata) + " }\\n";
+                      } catch (JsonProcessingException e) {
+                          throw CommonError.jsonOperationError("Elasticsearch", "fixed index metadata", e);
+                      }
+                  } else {
+                      fixedIndexHeader = null;
+                  }
+                  this.vectorizationFields = vectorizationFields;""")
+          text = text.replace('        Map<String, String> indexMetadata = createMetadata(row);',
+              '        if (fixedIndexHeader != null) {\n'
+              '            return fixedIndexHeader + documentStr;\n'
+              '        }\n'
+              '        Map<String, String> indexMetadata = createMetadata(row);')
+          assert text.count('return fixedIndexHeader + documentStr;') == 1
+          serializer.write_text(text)
           PY
           fi
           ./mvnw -B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true \

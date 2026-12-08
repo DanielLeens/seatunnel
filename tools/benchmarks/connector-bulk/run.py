@@ -138,7 +138,7 @@ def baseline_command(name, rows, batch_size, csv_mode):
     ]
     writer = content["writer"]["parameter"]
     if TARGET == "es":
-        writer.update({"index": name, "batchSize": BATCH_SIZE})
+        writer.update({"index": name, "batchSize": batch_size})
     else:
         writer.update({"labelPrefix": name + "_", "maxBatchRows": batch_size})
         if csv_mode:
@@ -168,7 +168,7 @@ def seatunnel_command(name, rows, batch_size, csv_mode, direct):
         .replace("local_smoke_seatunnel", name)
         .replace("smoke_full_st", name)
         .replace("local_smoke_st", name)
-        .replace("max_batch_size=1000", f"max_batch_size={BATCH_SIZE}")
+        .replace("max_batch_size=1000", f"max_batch_size={batch_size}")
         .replace("doris.batch.size=1000", f"doris.batch.size={batch_size}"))
     if TARGET == "doris":
         content = content.replace("sink.enable-2pc=false",
@@ -277,8 +277,8 @@ def main():
             try:
                 wait_for(port_open)
                 choices = {
-                    "reference": [(20000, False, False), (40000, False, False), (40000, True, False)],
-                    "candidate": [(40000, False, False), (60000, False, True), (40000, True, True)],
+                    variant: [(size, False, False) for size in (5000, 10000)]
+                    for variant in ("reference", "candidate")
                 }
                 winners = {}
                 for variant, configs in choices.items():
