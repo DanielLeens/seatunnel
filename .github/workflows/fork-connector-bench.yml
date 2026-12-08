@@ -64,6 +64,15 @@ jobs:
           module=connector-doris
           git fetch --no-tags origin refs/heads/codex-doris-csv-default-delimiter-20261208
           git checkout a3a0883307e2 -- seatunnel-connectors-v2/connector-doris
+          python3 - <<'PY'
+          from pathlib import Path
+          sink = next(Path('seatunnel-connectors-v2/connector-doris').rglob('DorisSink.java'))
+          text = sink.read_text()
+          marker = '                SupportMultiTableSink,'
+          assert text.count(marker) == 1
+          sink.write_text(text.replace(marker + '\n', '').replace(
+              'import org.apache.seatunnel.api.sink.SupportMultiTableSink;\n', ''))
+          PY
           ./mvnw -B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true \
             -Dlicense.skipAddThirdParty=true -Dskip.spotless=true \
             -pl :seatunnel-starter,:connector-jdbc,:"$module" -am package

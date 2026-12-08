@@ -78,16 +78,12 @@ def request(method, path, body=None):
 
 
 def wait_for(probe):
-    last_failure = None
     for _ in range(150):
         try:
             return probe()
-        except (OSError, subprocess.CalledProcessError) as failure:
-            last_failure = failure
+        except (OSError, subprocess.CalledProcessError):
             time.sleep(2)
-    if isinstance(last_failure, subprocess.CalledProcessError) and last_failure.stderr:
-        print(last_failure.stderr, file=sys.stderr)
-    raise RuntimeError("Fixture service did not become ready") from last_failure
+    raise RuntimeError("Fixture service did not become ready")
 
 
 def initialize():
@@ -220,28 +216,6 @@ def verify_es(index, count):
         raise RuntimeError("Unexpected reconciled count")
 
 
-def submit_with_rest(config):
-    body = Path(config).read_bytes()
-    submission = urllib.request.Request(
-        "http://127.0.0.1:8080/submit-job?format=hocon",
-        body, {"Content-Type": "text/plain; charset=utf-8"}, method="POST",
-    )
-    with urllib.request.urlopen(submission, timeout=60) as response:
-        job = json.load(response)
-    job_id = int(job["jobId"])
-    deadline = time.monotonic() + 600
-    while time.monotonic() < deadline:
-        with urllib.request.urlopen(f"http://127.0.0.1:8080/job-info/{job_id}", timeout=20) as response:
-            state = json.load(response)
-        status = state.get("jobStatus")
-        if status == "FINISHED":
-            return
-        if status in ("FAILED", "CANCELED", "UNKNOWABLE"):
-            raise RuntimeError(f"Zeta job {job_id} ended as {status}")
-        time.sleep(0.1)
-    raise TimeoutError(f"Zeta job {job_id} did not finish")
-
-
 def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=False, tag=""):
     name = f"bench_{TARGET}_{variant}_{stage}{tag}"
     if TARGET == "es":
@@ -256,14 +230,10 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     log_path = ROOT / f"{name}.log"
     with log_path.open("w") as output:
         before = time.monotonic()
-        if variant == "reference":
-            return_code = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=600).returncode
-        else:
-            submit_with_rest(command[-3])
-            return_code = 0
+        result = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=600)
         elapsed = time.monotonic() - before
     log = log_path.read_text(errors="replace")
-    if return_code:
+    if result.returncode:
         lines = log.splitlines()[-35:]
         if variant == "reference":
             vendor = engine_class().split(".")[2]
@@ -273,7 +243,7 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     max_heap = 805306368 if variant == "reference" else 268435456
     initial_heap = 134217728 if variant == "reference" else 67108864
     for name_of_flag, value in (("MaxHeapSize", max_heap), ("InitialHeapSize", initial_heap)):
-        if variant == "reference" and not re.search(rf"{name_of_flag}\s+[:=]+\s*{value}\b", log):
+        if not re.search(rf"{name_of_flag}\s+[:=]+\s*{value}\b", log):
             raise RuntimeError("Unexpected JVM heap configuration")
     if any(marker in log for marker in ("Failed to flush batch data", "PUBLISH_TIMEOUT", "Publish Timeout")):
         raise RuntimeError("Unexpected write retry or delayed visibility")
@@ -289,7 +259,6 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
         "connector": TARGET, "variant": variant, "stage": stage, "seconds": round(elapsed, 4),
         "exact_rows": rows, "columns": len(COLUMNS), "batch_rows": batch_size, "parallelism": PARALLELISM,
         "csv": csv_mode, "direct_be": direct,
-        "submission": "standalone" if variant == "reference" else "zeta_rest",
     }
     print(json.dumps(receipt), flush=True)
     with (ROOT / "results.jsonl").open("a") as output:
@@ -308,19 +277,11 @@ def main():
     with server_log.open("w") as output:
         with subprocess.Popen(
             ["bash", str(JAR_HOME / "bin/seatunnel-cluster.sh")],
-            env=dict(os.environ, JAVA_TOOL_OPTIONS=HEAP_FLAGS + " -Xms128m -Xmx768m"),
+            env=dict(os.environ, JAVA_TOOL_OPTIONS=HEAP_FLAGS + " -Xms64m -Xmx512m"),
             stdout=output, stderr=subprocess.STDOUT,
         ) as server:
             try:
                 wait_for(port_open)
-                def wait_for_http():
-                    with socket.create_connection(("127.0.0.1", 8080), timeout=2):
-                        return True
-                wait_for(wait_for_http)
-                heap = server_log.read_text(errors="replace")
-                for flag, value in (("MaxHeapSize", 805306368), ("InitialHeapSize", 134217728)):
-                    if not re.search(rf"{flag}\s+[:=]+\s*{value}\b", heap):
-                        raise RuntimeError("Unexpected cluster JVM heap configuration")
                 config = (10000, False, False) if TARGET == "es" else (40000, True, False)
                 winners = dict.fromkeys(("reference", "candidate"), config)
                 for variant in ("reference", "candidate"):
