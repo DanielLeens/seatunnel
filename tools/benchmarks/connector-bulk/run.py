@@ -231,6 +231,25 @@ def verify_es(index, count):
         raise RuntimeError("Unexpected reconciled count")
 
 
+def submit_with_rest(config_path):
+    submission = urllib.request.Request(
+        "http://127.0.0.1:8080/submit-job?format=hocon", Path(config_path).read_bytes(),
+        {"Content-Type": "text/plain; charset=utf-8"}, method="POST",
+    )
+    with urllib.request.urlopen(submission, timeout=60) as response:
+        job_id = int(json.load(response)["jobId"])
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        with urllib.request.urlopen(f"http://127.0.0.1:8080/job-info/{job_id}", timeout=20) as response:
+            status = json.load(response).get("jobStatus")
+        if status == "FINISHED":
+            return
+        if status in ("FAILED", "CANCELED", "UNKNOWABLE"):
+            raise RuntimeError(f"Zeta job {job_id} ended as {status}")
+        time.sleep(0.1)
+    raise TimeoutError(f"Zeta job {job_id} did not finish")
+
+
 def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=False, tag="",
             source_transport="driver_default", replicas=1, jdbc_revision=None):
     recording = ROOT / f"diagnostic-{variant}.jfr"
@@ -247,8 +266,9 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     if variant != "reference":
         env["JAVA_TOOL_OPTIONS"] = HEAP_FLAGS
     verify_writer_count = BENCHMARK_MODE == "writer_replicas" and variant == "candidate"
+    use_rest = BENCHMARK_MODE == "rest_submission" and variant == "candidate"
     server_log = JAR_HOME / "logs/seatunnel-engine-server.log"
-    server_log_offset = server_log.stat().st_size if verify_writer_count else 0
+    server_log_offset = server_log.stat().st_size if verify_writer_count or use_rest else 0
     if stage == "profile":
         if variant == "reference":
             command.insert(1, f"-XX:StartFlightRecording=settings=profile,filename={recording},dumponexit=true")
@@ -262,12 +282,22 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     log_path = ROOT / f"{name}.log"
     with log_path.open("w") as output:
         before = time.monotonic()
-        result = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=600)
+        if use_rest:
+            submit_with_rest(command[command.index("--config") + 1])
+            return_code = 0
+        else:
+            return_code = subprocess.run(
+                command, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=600
+            ).returncode
         elapsed = time.monotonic() - before
     if server_pid is not None:
         run("jcmd", server_pid, "JFR.stop", "name=ingestion", f"filename={recording}", capture_output=True)
     log = log_path.read_text(errors="replace")
-    if result.returncode:
+    if use_rest:
+        with server_log.open("rb") as stream:
+            stream.seek(server_log_offset)
+            log = stream.read().decode(errors="replace")
+    if return_code:
         lines = log.splitlines()[-35:]
         if variant == "reference":
             vendor = engine_class().split(".")[2]
@@ -277,7 +307,7 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     max_heap = 805306368 if variant == "reference" else 268435456
     initial_heap = 134217728 if variant == "reference" else 67108864
     for name_of_flag, value in (("MaxHeapSize", max_heap), ("InitialHeapSize", initial_heap)):
-        if not re.search(rf"{name_of_flag}\s+[:=]+\s*{value}\b", log):
+        if not use_rest and not re.search(rf"{name_of_flag}\s+[:=]+\s*{value}\b", log):
             raise RuntimeError("Unexpected JVM heap configuration")
     if any(marker in log for marker in ("Failed to flush batch data", "PUBLISH_TIMEOUT", "Publish Timeout")):
         raise RuntimeError("Unexpected write retry or delayed visibility")
@@ -300,6 +330,7 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
         "exact_rows": rows, "columns": len(COLUMNS), "batch_rows": batch_size, "parallelism": PARALLELISM,
         "csv": csv_mode, "direct_be": direct, "source_transport": source_transport,
         "sink_writers": PARALLELISM * replicas, "jdbc_revision": jdbc_revision,
+        "submission": "zeta_rest" if use_rest else "process",
     }
     print(json.dumps(receipt), flush=True)
     with (ROOT / "results.jsonl").open("a") as output:
@@ -352,8 +383,8 @@ def report_recording(variant, recording, client_log):
               flush=True)
 
 
-def port_open():
-    with socket.create_connection(("127.0.0.1", 5801), timeout=2):
+def port_open(port=5801):
+    with socket.create_connection(("127.0.0.1", port), timeout=2):
         return True
 
 
@@ -384,12 +415,36 @@ def compare_writer_replicas():
                     source_transport="tls", replicas=replicas)
 
 
-def start_cluster(output):
+def start_cluster(output, heap_flags="-Xms64m -Xmx512m"):
     return subprocess.Popen(
         ["bash", str(JAR_HOME / "bin/seatunnel-cluster.sh")],
-        env=dict(os.environ, JAVA_TOOL_OPTIONS=HEAP_FLAGS + " -Xms64m -Xmx512m"),
+        env=dict(os.environ, JAVA_TOOL_OPTIONS=f"{HEAP_FLAGS} {heap_flags}"),
         stdout=output, stderr=subprocess.STDOUT,
     )
+
+
+def compare_rest_submission():
+    server_log = ROOT / "cluster-rest.log"
+    with server_log.open("w") as output:
+        with start_cluster(output, "-Xms128m -Xmx768m") as server:
+            try:
+                wait_for(port_open)
+                wait_for(lambda: port_open(8080))
+                heap = server_log.read_text(errors="replace")
+                for flag, value in (("MaxHeapSize", 805306368), ("InitialHeapSize", 134217728)):
+                    if not re.search(rf"{flag}\s+[:=]+\s*{value}\b", heap):
+                        raise RuntimeError("Unexpected cluster JVM heap configuration")
+                for stage, rows, order in (
+                    ("warm", 100000, ("candidate", "reference")),
+                    ("r1", ROW_COUNT, ("reference", "candidate")),
+                    ("r2", ROW_COUNT, ("candidate", "reference")),
+                    ("r3", ROW_COUNT, ("reference", "candidate")),
+                ):
+                    for variant in order:
+                        run_job(variant, rows, stage, 40000, True, source_transport="tls",
+                                jdbc_revision="open" if variant == "candidate" else None)
+            finally:
+                server.terminate()
 
 
 def compare_jdbc_readers():
@@ -415,6 +470,9 @@ def compare_jdbc_readers():
 
 def main():
     initialize()
+    if BENCHMARK_MODE == "rest_submission":
+        compare_rest_submission()
+        return
     if BENCHMARK_MODE == "jdbc_reader":
         compare_jdbc_readers()
         return

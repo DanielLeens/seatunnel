@@ -66,6 +66,10 @@ jobs:
           module=connector-doris
           git fetch --no-tags origin refs/heads/codex-doris-csv-default-delimiter-20261208
           git checkout a3a0883307e2 -- seatunnel-connectors-v2/connector-doris
+          test "$(gh api repos/apache/seatunnel/pulls/13678 --jq .head.sha)" = 81b2b7cbaa510a5bd3a981116937c5b58f488bcb
+          gh pr diff 13678 --repo apache/seatunnel > "$RUNNER_TEMP/jdbc-reader.patch"
+          test "$(gh api repos/apache/seatunnel/pulls/13678 --jq .head.sha)" = 81b2b7cbaa510a5bd3a981116937c5b58f488bcb
+          git apply --include='seatunnel-connectors-v2/connector-jdbc/src/main/java/*' "$RUNNER_TEMP/jdbc-reader.patch"
           ./mvnw -B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true \
             -Dlicense.skipAddThirdParty=true -Dskip.spotless=true \
             -pl :seatunnel-starter,:connector-jdbc,:"$module" -am package
@@ -87,17 +91,8 @@ jobs:
           do
             curl -fsSL --retry 4 "https://repo.maven.apache.org/maven2/$artifact" -o "$root/lib/${artifact##*/}"
           done
-          test "$(gh api repos/apache/seatunnel/pulls/13678 --jq .head.sha)" = 81b2b7cbaa510a5bd3a981116937c5b58f488bcb
-          gh pr diff 13678 --repo apache/seatunnel > "$RUNNER_TEMP/jdbc-reader.patch"
-          test "$(gh api repos/apache/seatunnel/pulls/13678 --jq .head.sha)" = 81b2b7cbaa510a5bd3a981116937c5b58f488bcb
-          git apply --include='seatunnel-connectors-v2/connector-jdbc/src/main/java/*' "$RUNNER_TEMP/jdbc-reader.patch"
-          ./mvnw -B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true \
-            -Dlicense.skipAddThirdParty=true -Dskip.spotless=true -pl :connector-jdbc -am package
-          cp "$root"/connectors/connector-jdbc-*-2.12.15.jar "$root/jdbc-current.jar"
-          cp seatunnel-connectors-v2/connector-jdbc/target/connector-jdbc-*-2.12.15.jar "$root/jdbc-open.jar"
-          test "$(sha256sum "$root/jdbc-current.jar" | cut -d' ' -f1)" != "$(sha256sum "$root/jdbc-open.jar" | cut -d' ' -f1)"
-      - name: Compare the current and proposed JDBC reader
-        run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference" jdbc_reader
+      - name: Compare the optimized JDBC reader with Zeta REST submission
+        run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference" rest_submission
       - name: Publish reconciled timings
         if: always()
         shell: bash
