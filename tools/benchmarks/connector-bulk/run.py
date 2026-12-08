@@ -435,7 +435,8 @@ def compare_rest_submission():
                     if not re.search(rf"{flag}\s+[:=]+\s*{value}\b", heap):
                         raise RuntimeError("Unexpected cluster JVM heap configuration")
                 for stage, rows, order in (
-                    ("warm", 100000, ("candidate", "reference")),
+                    ("warm1", ROW_COUNT, ("reference", "candidate")),
+                    ("warm2", ROW_COUNT, ("candidate", "reference")),
                     ("r1", ROW_COUNT, ("reference", "candidate")),
                     ("r2", ROW_COUNT, ("candidate", "reference")),
                     ("r3", ROW_COUNT, ("reference", "candidate")),
