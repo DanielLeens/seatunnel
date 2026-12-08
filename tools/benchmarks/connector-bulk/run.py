@@ -276,24 +276,10 @@ def main():
         ) as server:
             try:
                 wait_for(port_open)
-                choices = {
-                    "reference": [(40000, True, False)],
-                    "candidate": [(40000, True, True), (80000, True, True), (40000, True, False)],
-                }
-                winners = {}
-                for variant, configs in choices.items():
-                    observed = []
-                    for position, config in enumerate(configs):
-                        try:
-                            run_job(variant, 1000, "smoke", *config, tag=str(position))
-                            elapsed = run_job(variant, ROW_COUNT, "trial", *config, tag=str(position))
-                        except (RuntimeError, subprocess.CalledProcessError, urllib.error.HTTPError) as error:
-                            print(f"Rejected tuning trial {variant}/{position}: {error}", flush=True)
-                            continue
-                        observed.append((elapsed, config))
-                    if not observed:
-                        raise RuntimeError(f"No reconciled {variant} configuration")
-                    winners[variant] = min(observed)[1]
+                config = (10000, False, False) if TARGET == "es" else (40000, True, False)
+                winners = dict.fromkeys(("reference", "candidate"), config)
+                for variant in ("reference", "candidate"):
+                    run_job(variant, 1000, "smoke", *config)
                 for stage, rows, order in (
                     ("warm", 100000, ("candidate", "reference")),
                     ("r1", ROW_COUNT, ("reference", "candidate")),
