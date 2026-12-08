@@ -277,8 +277,8 @@ def main():
             try:
                 wait_for(port_open)
                 choices = {
-                    variant: [(size, False, False) for size in (5000, 10000)]
-                    for variant in ("reference", "candidate")
+                    "reference": [(40000, True, False)],
+                    "candidate": [(40000, True, True), (80000, True, True), (40000, True, False)],
                 }
                 winners = {}
                 for variant, configs in choices.items():
