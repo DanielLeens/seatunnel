@@ -23,6 +23,7 @@ import gzip
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -231,7 +232,7 @@ def verify_es(index, count):
 
 
 def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=False, tag="",
-            source_transport="driver_default", replicas=1):
+            source_transport="driver_default", replicas=1, jdbc_revision=None):
     recording = ROOT / f"diagnostic-{variant}.jfr"
     server_pid = None
     name = f"bench_{TARGET}_{variant}_{stage}{tag}"
@@ -298,7 +299,7 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
         "connector": TARGET, "variant": variant, "stage": stage, "seconds": round(elapsed, 4),
         "exact_rows": rows, "columns": len(COLUMNS), "batch_rows": batch_size, "parallelism": PARALLELISM,
         "csv": csv_mode, "direct_be": direct, "source_transport": source_transport,
-        "sink_writers": PARALLELISM * replicas,
+        "sink_writers": PARALLELISM * replicas, "jdbc_revision": jdbc_revision,
     }
     print(json.dumps(receipt), flush=True)
     with (ROOT / "results.jsonl").open("a") as output:
@@ -383,15 +384,43 @@ def compare_writer_replicas():
                     source_transport="tls", replicas=replicas)
 
 
+def start_cluster(output):
+    return subprocess.Popen(
+        ["bash", str(JAR_HOME / "bin/seatunnel-cluster.sh")],
+        env=dict(os.environ, JAVA_TOOL_OPTIONS=HEAP_FLAGS + " -Xms64m -Xmx512m"),
+        stdout=output, stderr=subprocess.STDOUT,
+    )
+
+
+def compare_jdbc_readers():
+    jdbc_jar, = (JAR_HOME / "connectors").glob("connector-jdbc-*-2.12.15.jar")
+    for round_index in range(3):
+        revisions = ("current", "open") if round_index % 2 == 0 else ("open", "current")
+        order = ("candidate", "reference") if round_index % 2 == 0 else ("reference", "candidate")
+        for revision in revisions:
+            shutil.copyfile(ROOT / f"jdbc-{revision}.jar", jdbc_jar)
+            tag = f"_{revision}"
+            with (ROOT / f"cluster-{round_index}{tag}.log").open("w") as output:
+                with start_cluster(output) as server:
+                    try:
+                        wait_for(port_open)
+                        run_job("candidate", 100000, f"warm{round_index}", 40000, True,
+                                tag=tag, source_transport="tls", jdbc_revision=revision)
+                        for variant in order:
+                            run_job(variant, ROW_COUNT, f"r{round_index + 1}", 40000, True,
+                                    tag=tag, source_transport="tls", jdbc_revision=revision)
+                    finally:
+                        server.terminate()
+
+
 def main():
     initialize()
+    if BENCHMARK_MODE == "jdbc_reader":
+        compare_jdbc_readers()
+        return
     server_log = ROOT / "cluster.log"
     with server_log.open("w") as output:
-        with subprocess.Popen(
-            ["bash", str(JAR_HOME / "bin/seatunnel-cluster.sh")],
-            env=dict(os.environ, JAVA_TOOL_OPTIONS=HEAP_FLAGS + " -Xms64m -Xmx512m"),
-            stdout=output, stderr=subprocess.STDOUT,
-        ) as server:
+        with start_cluster(output) as server:
             try:
                 wait_for(port_open)
                 if BENCHMARK_MODE == "source_transport":

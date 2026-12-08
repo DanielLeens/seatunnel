@@ -58,6 +58,8 @@ jobs:
           tar -xzf "$root/reference.tar.gz" -C "$root/reference" --strip-components=1
           rm "$root/reference.tar.gz" "$root/reference-readme"
       - name: Build the benchmark candidate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
@@ -85,8 +87,17 @@ jobs:
           do
             curl -fsSL --retry 4 "https://repo.maven.apache.org/maven2/$artifact" -o "$root/lib/${artifact##*/}"
           done
-      - name: Compare writer replica settings with reconciled million-row runs
-        run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference" writer_replicas
+          test "$(gh api repos/apache/seatunnel/pulls/13678 --jq .head.sha)" = 81b2b7cbaa510a5bd3a981116937c5b58f488bcb
+          gh pr diff 13678 --repo apache/seatunnel > "$RUNNER_TEMP/jdbc-reader.patch"
+          test "$(gh api repos/apache/seatunnel/pulls/13678 --jq .head.sha)" = 81b2b7cbaa510a5bd3a981116937c5b58f488bcb
+          git apply --include='seatunnel-connectors-v2/connector-jdbc/src/main/java/*' "$RUNNER_TEMP/jdbc-reader.patch"
+          ./mvnw -B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true \
+            -Dlicense.skipAddThirdParty=true -Dskip.spotless=true -pl :connector-jdbc -am package
+          cp "$root"/connectors/connector-jdbc-*-2.12.15.jar "$root/jdbc-current.jar"
+          cp seatunnel-connectors-v2/connector-jdbc/target/connector-jdbc-*-2.12.15.jar "$root/jdbc-open.jar"
+          test "$(sha256sum "$root/jdbc-current.jar" | cut -d' ' -f1)" != "$(sha256sum "$root/jdbc-open.jar" | cut -d' ' -f1)"
+      - name: Compare the current and proposed JDBC reader
+        run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference" jdbc_reader
       - name: Publish reconciled timings
         if: always()
         shell: bash
