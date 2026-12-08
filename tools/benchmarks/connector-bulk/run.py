@@ -398,7 +398,7 @@ def compare_jdbc_readers():
         revisions = ("current", "open") if round_index % 2 == 0 else ("open", "current")
         order = ("candidate", "reference") if round_index % 2 == 0 else ("reference", "candidate")
         for revision in revisions:
-            shutil.copyfile(ROOT / f"jdbc-{revision}.jar", jdbc_jar)
+            shutil.copyfile(JAR_HOME / f"jdbc-{revision}.jar", jdbc_jar)
             tag = f"_{revision}"
             with (ROOT / f"cluster-{round_index}{tag}.log").open("w") as output:
                 with start_cluster(output) as server:
