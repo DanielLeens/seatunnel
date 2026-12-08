@@ -1,0 +1,108 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+name: Fork connector ingestion benchmark
+on:
+  push:
+    branches: ['codex-connector-bulk-bench-20261202']
+permissions:
+  contents: read
+jobs:
+  ingestion:
+    if: github.repository == 'DanielLeens/seatunnel'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        connector: [doris, es]
+    env:
+      CONNECTOR: ${{ matrix.connector }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Prepare upstream reference distribution
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/connector-bulk"
+          mkdir -p "$root/reference"
+          gh api 'repositories/117965972/readme?ref=d9fe5225662bd50a6766a4b1521c5217636c1c6b' \
+            --jq .content | base64 -d > "$root/reference-readme"
+          bundle_url="$(python3 -c 'import re,sys; print(re.search(r"https://[^\s)]+/202308/[^\s)]+\.tar\.gz", open(sys.argv[1]).read()).group())' "$root/reference-readme")"
+          curl -fsSL --retry 4 --connect-timeout 20 "$bundle_url" -o "$root/reference.tar.gz"
+          sha256sum "$root/reference.tar.gz" | cut -d' ' -f1
+          tar -xzf "$root/reference.tar.gz" -C "$root/reference" --strip-components=1
+          rm "$root/reference.tar.gz" "$root/reference-readme"
+      - name: Build the benchmark candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          module=connector-doris
+          if [[ "$CONNECTOR" == es ]]; then
+            module=connector-elasticsearch
+            python3 - <<'PY'
+          from pathlib import Path
+          path = next(Path('seatunnel-connectors-v2/connector-elasticsearch').rglob('EsRestClient.java'))
+          source = path.read_text()
+          line = '        Request request = new Request("POST", "/_bulk");'
+          assert source.count(line) == 1
+          path.write_text(source.replace(line, line + '\n        request.addParameter("filter_path", "errors,took,items.*.error");'))
+          PY
+          fi
+          ./mvnw -B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true \
+            -Dlicense.skipAddThirdParty=true -Dskip.spotless=true \
+            -pl :seatunnel-starter,:connector-jdbc,:"$module" -am package
+          root="$RUNNER_TEMP/connector-bulk/seatunnel"
+          mkdir -p "$root"/{bin,config,starter,connectors,lib,logs}
+          cp seatunnel-core/seatunnel-starter/src/main/bin/*.sh "$root/bin/"
+          cp -R config/. "$root/config/"
+          cp seatunnel-core/seatunnel-starter/target/seatunnel-starter.jar "$root/starter/"
+          cp seatunnel-connectors-v2/connector-jdbc/target/connector-jdbc-*-2.12.15.jar "$root/connectors/"
+          cp seatunnel-connectors-v2/"$module"/target/"$module"-*-2.12.15.jar "$root/connectors/"
+          cp plugin-mapping.properties "$root/connectors/"
+          sed -i -e 's/^-Xms.*/-Xms64m/' -e 's/^-Xmx.*/-Xmx256m/' "$root/config/jvm_client_options"
+          sed -i -e '/^-Xms/d' -e '/^-Xmx/d' "$root/config/jvm_options"
+          for artifact in \
+            com/mysql/mysql-connector-j/8.0.33/mysql-connector-j-8.0.33.jar \
+            com/google/code/gson/gson/2.8.9/gson-2.8.9.jar \
+            org/apache/hadoop/hadoop-client-api/3.3.4/hadoop-client-api-3.3.4.jar \
+            org/apache/hadoop/hadoop-client-runtime/3.3.4/hadoop-client-runtime-3.3.4.jar
+          do
+            curl -fsSL --retry 4 "https://repo.maven.apache.org/maven2/$artifact" -o "$root/lib/${artifact##*/}"
+          done
+      - name: Run three alternating million-row pairs
+        run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference"
+      - name: Publish reconciled timings
+        if: always()
+        shell: bash
+        run: |
+          receipts="$RUNNER_TEMP/connector-bulk/results.jsonl"
+          if [[ -f "$receipts" ]]; then
+            printf '### %s\n\n```json\n' "$CONNECTOR" >> "$GITHUB_STEP_SUMMARY"
+            cat "$receipts" >> "$GITHUB_STEP_SUMMARY"
+            printf '```\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
