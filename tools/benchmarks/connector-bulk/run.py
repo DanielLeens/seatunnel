@@ -78,12 +78,16 @@ def request(method, path, body=None):
 
 
 def wait_for(probe):
+    last_failure = None
     for _ in range(150):
         try:
             return probe()
-        except (OSError, subprocess.CalledProcessError):
+        except (OSError, subprocess.CalledProcessError) as failure:
+            last_failure = failure
             time.sleep(2)
-    raise RuntimeError("Fixture service did not become ready")
+    if isinstance(last_failure, subprocess.CalledProcessError) and last_failure.stderr:
+        print(last_failure.stderr, file=sys.stderr)
+    raise RuntimeError("Fixture service did not become ready") from last_failure
 
 
 def initialize():
@@ -97,7 +101,13 @@ def initialize():
     else:
         run("docker", "run", "-d", "--network", "host", "--name", "fixture-target",
             "apache/doris:all-in-one-4.1.3")
-        wait_for(lambda: sql("CREATE DATABASE IF NOT EXISTS local_benchmark", 9030))
+        def ready_to_create_fixture():
+            sql("CREATE DATABASE IF NOT EXISTS local_benchmark", 9030)
+            return sql(
+                "CREATE TABLE IF NOT EXISTS local_benchmark.bench_readiness " + DORIS_SCHEMA, 9030
+            )
+        wait_for(ready_to_create_fixture)
+        sql("DROP TABLE local_benchmark.bench_readiness FORCE", 9030)
     wait_for(lambda: sql("SELECT 1"))
     with (FIXTURES / "source-fixture.sql").open() as fixture:
         run("docker", "exec", "-i", "fixture-mysql", "mysql", "-uroot", "-pfixture-only", stdin=fixture)
