@@ -45,6 +45,11 @@ PARALLELISM = 3
 BATCH_SIZE = 5000 if TARGET == "es" else 20000
 ROW_COUNT = 1000000
 HEAP_FLAGS = "-Duser.timezone=UTC -Dhazelcast.phone.home.enabled=false -XX:+PrintFlagsFinal"
+MYSQL_TRANSPORT_OPTIONS = {
+    "driver_default": "",
+    "tls": "&useSSL=true&requireSSL=true&verifyServerCertificate=false",
+    "plaintext": "&useSSL=false",
+}
 DORIS_SCHEMA = (
     "(id BIGINT NOT NULL, small_value SMALLINT, int_value INT, big_value BIGINT,"
     " decimal_value DECIMAL(20,4), float_value FLOAT, double_value DOUBLE, boolean_value TINYINT,"
@@ -134,10 +139,11 @@ def engine_class():
     raise RuntimeError("Baseline archive did not include its job engine")
 
 
-def baseline_command(name, rows, batch_size, csv_mode):
+def baseline_command(name, rows, batch_size, csv_mode, source_transport):
     conf = json.loads((FIXTURES / f"{TARGET}-baseline.json").read_text())
     content = conf["job"]["content"][0]
     params = content["reader"]["parameter"]["connection"][0]
+    params["jdbcUrl"][0] += MYSQL_TRANSPORT_OPTIONS[source_transport]
     query = params["querySql"][0].replace("id <= 1000", f"id <= {rows}")
     bounds = [part * rows // PARALLELISM for part in range(PARALLELISM + 1)]
     params["querySql"] = [
@@ -166,9 +172,11 @@ def baseline_command(name, rows, batch_size, csv_mode):
     return command
 
 
-def seatunnel_command(name, rows, batch_size, csv_mode, direct):
+def seatunnel_command(name, rows, batch_size, csv_mode, direct, source_transport):
     content = (FIXTURES / f"{TARGET}-seatunnel.conf").read_text()
-    content = (content.replace("parallelism=1", f"parallelism={PARALLELISM}")
+    mysql_transport_options = MYSQL_TRANSPORT_OPTIONS[source_transport]
+    content = (content.replace('serverTimezone=UTC"', f'serverTimezone=UTC{mysql_transport_options}"')
+        .replace("parallelism=1", f"parallelism={PARALLELISM}")
         .replace("id <= 1000", f"id <= {rows}")
         .replace("fetch_size=-2147483648",
                  f'partition_column="id"\npartition_num={PARALLELISM}\npartition_lower_bound=1\n'
@@ -218,7 +226,8 @@ def verify_es(index, count):
         raise RuntimeError("Unexpected reconciled count")
 
 
-def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=False, tag=""):
+def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=False, tag="",
+            source_transport="driver_default"):
     recording = ROOT / f"diagnostic-{variant}.jfr"
     server_pid = None
     name = f"bench_{TARGET}_{variant}_{stage}{tag}"
@@ -226,8 +235,9 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
         request("PUT", f"/{name}", json.loads((FIXTURES / "es-mapping.json").read_text()))
     else:
         sql(f"CREATE TABLE local_benchmark.{name} " + DORIS_SCHEMA, 9030)
-    command = (baseline_command(name, rows, batch_size, csv_mode) if variant == "reference"
-               else seatunnel_command(name, rows, batch_size, csv_mode, direct))
+    command = (baseline_command(name, rows, batch_size, csv_mode, source_transport)
+               if variant == "reference" else
+               seatunnel_command(name, rows, batch_size, csv_mode, direct, source_transport))
     env = dict(os.environ)
     if variant != "reference":
         env["JAVA_TOOL_OPTIONS"] = HEAP_FLAGS
@@ -274,7 +284,7 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     receipt = {
         "connector": TARGET, "variant": variant, "stage": stage, "seconds": round(elapsed, 4),
         "exact_rows": rows, "columns": len(COLUMNS), "batch_rows": batch_size, "parallelism": PARALLELISM,
-        "csv": csv_mode, "direct_be": direct,
+        "csv": csv_mode, "direct_be": direct, "source_transport": source_transport,
     }
     print(json.dumps(receipt), flush=True)
     with (ROOT / "results.jsonl").open("a") as output:
@@ -332,6 +342,21 @@ def port_open():
         return True
 
 
+def compare_source_transport():
+    batch_size, csv_mode, direct = 40000, True, False
+    for transport in ("tls", "plaintext"):
+        for variant in ("reference", "candidate"):
+            run_job(variant, 100000, "warm", batch_size, csv_mode, direct,
+                    tag=f"_{transport}", source_transport=transport)
+    for round_index in range(3):
+        transports = ("tls", "plaintext") if round_index % 2 == 0 else ("plaintext", "tls")
+        variants = ("candidate", "reference") if round_index % 2 == 0 else ("reference", "candidate")
+        for transport in transports:
+            for variant in variants:
+                run_job(variant, ROW_COUNT, f"r{round_index + 1}", batch_size, csv_mode, direct,
+                        tag=f"_{transport}", source_transport=transport)
+
+
 def main():
     initialize()
     server_log = ROOT / "cluster.log"
@@ -343,6 +368,9 @@ def main():
         ) as server:
             try:
                 wait_for(port_open)
+                if sys.argv[3:] == ["source_transport"]:
+                    compare_source_transport()
+                    return
                 config = (10000, False, False) if TARGET == "es" else (40000, True, False)
                 winners = dict.fromkeys(("reference", "candidate"), config)
                 for variant in ("reference", "candidate"):

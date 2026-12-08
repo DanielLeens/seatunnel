@@ -85,8 +85,8 @@ jobs:
           do
             curl -fsSL --retry 4 "https://repo.maven.apache.org/maven2/$artifact" -o "$root/lib/${artifact##*/}"
           done
-      - name: Profile the reconciled million-row ingestion paths
-        run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference"
+      - name: Compare source transport with reconciled million-row runs
+        run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference" source_transport
       - name: Publish reconciled timings
         if: always()
         shell: bash
