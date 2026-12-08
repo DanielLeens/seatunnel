@@ -41,6 +41,7 @@ JAR_HOME = ROOT / "seatunnel"
 CLASS_PATH = f"{ROOT}:{JAR_HOME}/lib/*"
 TARGET = sys.argv[1]
 BASELINE_BUNDLE = Path(sys.argv[2])
+BENCHMARK_MODE = sys.argv[3] if len(sys.argv) > 3 else "profile"
 PARALLELISM = 3
 BATCH_SIZE = 5000 if TARGET == "es" else 20000
 ROW_COUNT = 1000000
@@ -172,7 +173,7 @@ def baseline_command(name, rows, batch_size, csv_mode, source_transport):
     return command
 
 
-def seatunnel_command(name, rows, batch_size, csv_mode, direct, source_transport):
+def seatunnel_command(name, rows, batch_size, csv_mode, direct, source_transport, replicas):
     content = (FIXTURES / f"{TARGET}-seatunnel.conf").read_text()
     mysql_transport_options = MYSQL_TRANSPORT_OPTIONS[source_transport]
     content = (content.replace('serverTimezone=UTC"', f'serverTimezone=UTC{mysql_transport_options}"')
@@ -189,6 +190,9 @@ def seatunnel_command(name, rows, batch_size, csv_mode, direct, source_transport
     if TARGET == "doris":
         content = content.replace("sink.enable-2pc=false",
                                   "sink.buffer-size=1048576\nsink.buffer-count=8\nsink.enable-2pc=false")
+        if replicas != 1:
+            content = content.replace("sink.enable-2pc=false",
+                                      f"multi_table_sink_replica={replicas}\nsink.enable-2pc=false")
     if direct:
         content = content.replace('fenodes="127.0.0.1:8030"',
                                   'fenodes="127.0.0.1:8030"\ndirect_to_be=true\nbenodes="127.0.0.1:8040"')
@@ -227,7 +231,7 @@ def verify_es(index, count):
 
 
 def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=False, tag="",
-            source_transport="driver_default"):
+            source_transport="driver_default", replicas=1):
     recording = ROOT / f"diagnostic-{variant}.jfr"
     server_pid = None
     name = f"bench_{TARGET}_{variant}_{stage}{tag}"
@@ -237,10 +241,13 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
         sql(f"CREATE TABLE local_benchmark.{name} " + DORIS_SCHEMA, 9030)
     command = (baseline_command(name, rows, batch_size, csv_mode, source_transport)
                if variant == "reference" else
-               seatunnel_command(name, rows, batch_size, csv_mode, direct, source_transport))
+               seatunnel_command(name, rows, batch_size, csv_mode, direct, source_transport, replicas))
     env = dict(os.environ)
     if variant != "reference":
         env["JAVA_TOOL_OPTIONS"] = HEAP_FLAGS
+    verify_writer_count = BENCHMARK_MODE == "writer_replicas" and variant == "candidate"
+    server_log = JAR_HOME / "logs/seatunnel-engine-server.log"
+    server_log_offset = server_log.stat().st_size if verify_writer_count else 0
     if stage == "profile":
         if variant == "reference":
             command.insert(1, f"-XX:StartFlightRecording=settings=profile,filename={recording},dumponexit=true")
@@ -281,10 +288,17 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
             str(ROOT / "doris.properties"), str(ROOT / "mysql.properties"), "local_benchmark." + name,
             str(rows), str(ROOT / f"{name}.verified"))
         sql(f"DROP TABLE local_benchmark.{name} FORCE", 9030)
+    if verify_writer_count:
+        with server_log.open("rb") as stream:
+            stream.seek(server_log_offset)
+            writers = stream.read().count(b"init RecordBuffer capacity 1048576, count 8")
+        if writers != PARALLELISM * replicas:
+            raise RuntimeError(f"Expected {PARALLELISM * replicas} Doris writers, observed {writers}")
     receipt = {
         "connector": TARGET, "variant": variant, "stage": stage, "seconds": round(elapsed, 4),
         "exact_rows": rows, "columns": len(COLUMNS), "batch_rows": batch_size, "parallelism": PARALLELISM,
         "csv": csv_mode, "direct_be": direct, "source_transport": source_transport,
+        "sink_writers": PARALLELISM * replicas,
     }
     print(json.dumps(receipt), flush=True)
     with (ROOT / "results.jsonl").open("a") as output:
@@ -357,6 +371,18 @@ def compare_source_transport():
                         tag=f"_{transport}", source_transport=transport)
 
 
+def compare_writer_replicas():
+    configurations = (("candidate", 1), ("candidate", 2), ("reference", 1))
+    for variant, replicas in configurations:
+        run_job(variant, 100000, "warm", 40000, True, tag=f"_w{replicas}",
+                source_transport="tls", replicas=replicas)
+    for round_index in range(3):
+        order = configurations[round_index:] + configurations[:round_index]
+        for variant, replicas in order:
+            run_job(variant, ROW_COUNT, f"r{round_index + 1}", 40000, True, tag=f"_w{replicas}",
+                    source_transport="tls", replicas=replicas)
+
+
 def main():
     initialize()
     server_log = ROOT / "cluster.log"
@@ -368,8 +394,11 @@ def main():
         ) as server:
             try:
                 wait_for(port_open)
-                if sys.argv[3:] == ["source_transport"]:
+                if BENCHMARK_MODE == "source_transport":
                     compare_source_transport()
+                    return
+                if BENCHMARK_MODE == "writer_replicas":
+                    compare_writer_replicas()
                     return
                 config = (10000, False, False) if TARGET == "es" else (40000, True, False)
                 winners = dict.fromkeys(("reference", "candidate"), config)
