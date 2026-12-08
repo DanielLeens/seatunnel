@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        connector: [doris, es]
+        connector: [doris]
     env:
       CONNECTOR: ${{ matrix.connector }}
     steps:
@@ -62,35 +62,8 @@ jobs:
         run: |
           set -euo pipefail
           module=connector-doris
-          if [[ "$CONNECTOR" == es ]]; then
-            module=connector-elasticsearch
-            git fetch --no-tags origin 8f3fc187d88955a0915c39a44b848daf5fbddb63
-            git checkout FETCH_HEAD -- seatunnel-connectors-v2/connector-elasticsearch
-          else
-            git fetch --no-tags origin a3a0883307e21f6824e097db8457d00b958331f7
-            git checkout FETCH_HEAD -- seatunnel-connectors-v2/connector-doris
-            python3 - <<'PY'
-          from pathlib import Path
-          writer = next(Path('seatunnel-connectors-v2/connector-doris').rglob('DorisStreamLoad.java'))
-          source = writer.read_text().replace('import java.io.IOException;',
-              'import java.io.IOException;\nimport java.io.InputStream;\nimport java.io.OutputStream;')
-          original = '            InputStreamEntity entity = new InputStreamEntity(recordStream);'
-          assert source.count(original) == 1
-          writer.write_text(source.replace(original, '''            InputStreamEntity entity =
-                              new InputStreamEntity(recordStream) {
-                                  @Override
-                                  public void writeTo(OutputStream output) throws IOException {
-                                      try (InputStream input = getContent()) {
-                                          byte[] buffer = new byte[64 * 1024];
-                                          int size;
-                                          while ((size = input.read(buffer)) != -1) {
-                                              output.write(buffer, 0, size);
-                                          }
-                                      }
-                                  }
-                              };'''))
-          PY
-          fi
+          git fetch --no-tags origin refs/heads/codex-doris-csv-default-delimiter-20261208
+          git checkout a3a0883307e2 -- seatunnel-connectors-v2/connector-doris
           ./mvnw -B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true \
             -Dlicense.skipAddThirdParty=true -Dskip.spotless=true \
             -pl :seatunnel-starter,:connector-jdbc,:"$module" -am package
