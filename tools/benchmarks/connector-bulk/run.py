@@ -126,7 +126,7 @@ def engine_class():
     raise RuntimeError("Baseline archive did not include its job engine")
 
 
-def baseline_command(name, rows):
+def baseline_command(name, rows, batch_size, csv_mode):
     conf = json.loads((FIXTURES / f"{TARGET}-baseline.json").read_text())
     content = conf["job"]["content"][0]
     params = content["reader"]["parameter"]["connection"][0]
@@ -140,7 +140,10 @@ def baseline_command(name, rows):
     if TARGET == "es":
         writer.update({"index": name, "batchSize": BATCH_SIZE})
     else:
-        writer.update({"labelPrefix": name + "_", "maxBatchRows": BATCH_SIZE})
+        writer.update({"labelPrefix": name + "_", "maxBatchRows": batch_size})
+        if csv_mode:
+            writer["loadProps"] = {"format": "csv", "column_separator": "\t",
+                                    "strict_mode": "true", "max_filter_ratio": "0"}
         writer["connection"][0]["table"] = [name]
     conf["job"]["setting"]["speed"]["channel"] = PARALLELISM
     config = ROOT / f"{name}.json"
@@ -155,7 +158,7 @@ def baseline_command(name, rows):
     return command
 
 
-def seatunnel_command(name, rows, tuned):
+def seatunnel_command(name, rows, batch_size, csv_mode, direct):
     content = (FIXTURES / f"{TARGET}-seatunnel.conf").read_text()
     content = (content.replace("parallelism=1", f"parallelism={PARALLELISM}")
         .replace("id <= 1000", f"id <= {rows}")
@@ -166,10 +169,15 @@ def seatunnel_command(name, rows, tuned):
         .replace("smoke_full_st", name)
         .replace("local_smoke_st", name)
         .replace("max_batch_size=1000", f"max_batch_size={BATCH_SIZE}")
-        .replace("doris.batch.size=1000", f"doris.batch.size={BATCH_SIZE}"))
-    if TARGET == "doris" and tuned:
+        .replace("doris.batch.size=1000", f"doris.batch.size={batch_size}"))
+    if TARGET == "doris":
         content = content.replace("sink.enable-2pc=false",
                                   "sink.buffer-size=1048576\nsink.buffer-count=8\nsink.enable-2pc=false")
+    if direct:
+        content = content.replace('fenodes="127.0.0.1:8030"',
+                                  'fenodes="127.0.0.1:8030"\ndirect_to_be=true\nbenodes="127.0.0.1:8040"')
+    if csv_mode:
+        content = content.replace('format="json"\nread_json_by_line="true"', 'format="csv"')
     config = ROOT / f"{name}.conf"
     config.write_text(content)
     return ["bash", str(JAR_HOME / "bin/seatunnel.sh"), "--config", str(config), "-e", "cluster"]
@@ -202,13 +210,14 @@ def verify_es(index, count):
         raise RuntimeError("Unexpected reconciled count")
 
 
-def run_job(variant, rows, stage):
-    name = f"bench_{TARGET}_{variant}_{stage}"
+def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=False, tag=""):
+    name = f"bench_{TARGET}_{variant}_{stage}{tag}"
     if TARGET == "es":
         request("PUT", f"/{name}", json.loads((FIXTURES / "es-mapping.json").read_text()))
     else:
         sql(f"CREATE TABLE local_benchmark.{name} " + DORIS_SCHEMA, 9030)
-    command = baseline_command(name, rows) if variant == "reference" else seatunnel_command(name, rows, variant == "candidate")
+    command = (baseline_command(name, rows, batch_size, csv_mode) if variant == "reference"
+               else seatunnel_command(name, rows, batch_size, csv_mode, direct))
     env = dict(os.environ)
     if variant != "reference":
         env["JAVA_TOOL_OPTIONS"] = HEAP_FLAGS
@@ -242,11 +251,13 @@ def run_job(variant, rows, stage):
         sql(f"DROP TABLE local_benchmark.{name} FORCE", 9030)
     receipt = {
         "connector": TARGET, "variant": variant, "stage": stage, "seconds": round(elapsed, 4),
-        "exact_rows": rows, "columns": len(COLUMNS), "batch_rows": BATCH_SIZE, "parallelism": PARALLELISM,
+        "exact_rows": rows, "columns": len(COLUMNS), "batch_rows": batch_size, "parallelism": PARALLELISM,
+        "csv": csv_mode, "direct_be": direct,
     }
     print(json.dumps(receipt), flush=True)
     with (ROOT / "results.jsonl").open("a") as output:
         output.write(json.dumps(receipt) + "\n")
+    return elapsed
 
 
 def port_open():
@@ -265,16 +276,32 @@ def main():
         ) as server:
             try:
                 wait_for(port_open)
-                stages = [
-                    ("smoke", 1000, ("reference", "candidate")),
+                choices = {
+                    "reference": [(20000, False, False), (40000, False, False), (40000, True, False)],
+                    "candidate": [(40000, False, False), (60000, False, True), (40000, True, True)],
+                }
+                winners = {}
+                for variant, configs in choices.items():
+                    observed = []
+                    for position, config in enumerate(configs):
+                        try:
+                            run_job(variant, 1000, "smoke", *config, tag=str(position))
+                            elapsed = run_job(variant, ROW_COUNT, "trial", *config, tag=str(position))
+                        except (RuntimeError, subprocess.CalledProcessError, urllib.error.HTTPError) as error:
+                            print(f"Rejected tuning trial {variant}/{position}: {error}", flush=True)
+                            continue
+                        observed.append((elapsed, config))
+                    if not observed:
+                        raise RuntimeError(f"No reconciled {variant} configuration")
+                    winners[variant] = min(observed)[1]
+                for stage, rows, order in (
                     ("warm", 100000, ("candidate", "reference")),
                     ("r1", ROW_COUNT, ("reference", "candidate")),
                     ("r2", ROW_COUNT, ("candidate", "reference")),
                     ("r3", ROW_COUNT, ("reference", "candidate")),
-                ]
-                for stage, rows, order in stages:
+                ):
                     for variant in order:
-                        run_job(variant, rows, stage)
+                        run_job(variant, rows, stage, *winners[variant])
             finally:
                 server.terminate()
 

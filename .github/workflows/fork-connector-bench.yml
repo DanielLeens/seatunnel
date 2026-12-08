@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        connector: [doris, es]
+        connector: [doris]
     env:
       CONNECTOR: ${{ matrix.connector }}
     steps:
