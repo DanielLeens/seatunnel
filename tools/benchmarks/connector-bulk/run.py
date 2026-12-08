@@ -29,7 +29,9 @@ import sys
 import time
 import urllib.request
 import zipfile
+from collections import Counter
 from decimal import Decimal
+from statistics import median
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parent
@@ -217,6 +219,8 @@ def verify_es(index, count):
 
 
 def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=False, tag=""):
+    recording = ROOT / f"diagnostic-{variant}.jfr"
+    server_pid = None
     name = f"bench_{TARGET}_{variant}_{stage}{tag}"
     if TARGET == "es":
         request("PUT", f"/{name}", json.loads((FIXTURES / "es-mapping.json").read_text()))
@@ -227,11 +231,23 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     env = dict(os.environ)
     if variant != "reference":
         env["JAVA_TOOL_OPTIONS"] = HEAP_FLAGS
+    if stage == "profile":
+        if variant == "reference":
+            command.insert(1, f"-XX:StartFlightRecording=settings=profile,filename={recording},dumponexit=true")
+        else:
+            jvms = run("jcmd", "-l", capture_output=True, text=True).stdout.splitlines()
+            matches = [line.split()[0] for line in jvms if "SeaTunnelServer" in line]
+            if len(matches) != 1:
+                raise RuntimeError("Expected one isolated cluster JVM")
+            server_pid = matches[0]
+            run("jcmd", server_pid, "JFR.start", "name=ingestion", "settings=profile", capture_output=True)
     log_path = ROOT / f"{name}.log"
     with log_path.open("w") as output:
         before = time.monotonic()
         result = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=600)
         elapsed = time.monotonic() - before
+    if server_pid is not None:
+        run("jcmd", server_pid, "JFR.stop", "name=ingestion", f"filename={recording}", capture_output=True)
     log = log_path.read_text(errors="replace")
     if result.returncode:
         lines = log.splitlines()[-35:]
@@ -263,7 +279,52 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     print(json.dumps(receipt), flush=True)
     with (ROOT / "results.jsonl").open("a") as output:
         output.write(json.dumps(receipt) + "\n")
+    if stage == "profile":
+        report_recording(variant, recording, log)
     return elapsed
+
+
+def report_recording(variant, recording, client_log):
+    events = run("jfr", "print", "--json", "--stack-depth", "16", "--events",
+                 "jdk.ExecutionSample,jdk.SocketRead", str(recording), capture_output=True, text=True)
+    recording_events = json.loads(events.stdout)["recording"]["events"]
+    samples = Counter()
+    for event in recording_events:
+        values = event["values"]
+        frames = (values.get("stackTrace") or {}).get("frames", ())
+        if event["type"] != "jdk.ExecutionSample" or not frames:
+            continue
+        frame = frames[0]["method"]
+        class_name = frame["type"]["name"].replace("/", ".")
+        if variant == "reference":
+            vendor = engine_class().split(".")[2]
+            class_name = re.sub(re.escape(vendor), "reference", class_name, flags=re.IGNORECASE)
+        thread = values.get("sampledThread", {}).get("javaName", "unknown")
+        samples[(thread, class_name + "." + frame["name"])] += 1
+    print(json.dumps({
+        "diagnostic": variant,
+        "execution_samples": sum(samples.values()),
+        "hottest_frames": [[thread, method, count] for (thread, method), count in samples.most_common(24)],
+    }), flush=True)
+
+    # The installed client and server format the same Doris response with different whitespace.
+    logs = client_log
+    if variant != "reference":
+        logs += (JAR_HOME / "logs/seatunnel-engine-server.log").read_text(errors="replace")
+    summaries = []
+    for match in re.finditer(r"(?:load Result |StreamLoad response :\s*)(\{)", logs):
+        try:
+            data, _ = json.JSONDecoder().raw_decode(logs[match.start(1):])
+        except ValueError:
+            continue
+        if data.get("NumberTotalRows") and "ReceiveDataTimeMs" in data:
+            summaries.append(data)
+    if summaries:
+        measures = ("ReceiveDataTimeMs", "LoadTimeMs", "CommitAndPublishTimeMs", "WriteDataTimeMs")
+        print(json.dumps({"connector": "doris", "diagnostic": variant,
+                          "load_responses_in_logs": len(summaries),
+                          "p50_ms": {name: median(row[name] for row in summaries) for name in measures}}),
+              flush=True)
 
 
 def port_open():
@@ -288,9 +349,7 @@ def main():
                     run_job(variant, 1000, "smoke", *config)
                 for stage, rows, order in (
                     ("warm", 100000, ("candidate", "reference")),
-                    ("r1", ROW_COUNT, ("reference", "candidate")),
-                    ("r2", ROW_COUNT, ("candidate", "reference")),
-                    ("r3", ROW_COUNT, ("reference", "candidate")),
+                    ("profile", ROW_COUNT, ("reference", "candidate")),
                 ):
                     for variant in order:
                         run_job(variant, rows, stage, *winners[variant])
