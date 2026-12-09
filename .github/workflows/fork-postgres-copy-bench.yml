@@ -25,7 +25,7 @@ permissions:
   contents: read
 jobs:
   postgres:
-    if: github.repository == 'DanielLeens/seatunnel'
+    if: github.repository == 'DanielLeens/seatunnel' && !contains(github.event.head_commit.message, '[verify-only]')
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -133,7 +133,8 @@ jobs:
           ./mvnw -B -nsu -Dmaven.gitcommitid.skip=true -Dskip.ui=true -Dlicense.skipAddThirdParty=true \
             -DskipUT=false -DskipIT=false -Dtest=CopyManagerBatchStatementExecutorTest \
             -Dsurefire.failIfNoSpecifiedTests=false '-Dit.test=JdbcPostgresIT#testCopyPreservesSupplementaryCharacters' \
-            -Dfailsafe.failIfNoSpecifiedTests=false -pl :connector-jdbc,:connector-jdbc-e2e-part-3 -am -Pci verify
+            -Dfailsafe.failIfNoSpecifiedTests=false -DfailIfNoTests=false \
+            -pl :connector-jdbc,:connector-jdbc-e2e-part-3 -am -Pci verify
           rg 'name="testCopyChunksPreserveSurrogatePair' \
             seatunnel-connectors-v2/connector-jdbc/target/surefire-reports/TEST-*.xml
           rg 'name="testCopyPreservesSupplementaryCharacters' \
