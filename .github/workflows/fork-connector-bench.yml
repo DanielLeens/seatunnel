@@ -26,7 +26,7 @@ permissions:
 jobs:
   ingestion:
     if: github.repository == 'DanielLeens/seatunnel'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 55
     strategy:
       fail-fast: false
