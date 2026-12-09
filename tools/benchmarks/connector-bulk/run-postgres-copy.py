@@ -198,6 +198,17 @@ def run_job(variant, group, stage, rows):
       WHERE s.id <= {rows} AND ROW(s.*) IS DISTINCT FROM ROW(d.*)
     """
     if pg(compare) != "0":
+        mismatches = ", ".join(
+            f"CASE WHEN s.{column} IS DISTINCT FROM d.{column} THEN '{column}' END"
+            for column in COLUMNS
+        )
+        diagnostic = pg(f"""
+            SELECT s.id, concat_ws(',', {mismatches}), to_jsonb(s), to_jsonb(d)
+            FROM fixture s LEFT JOIN {table} d USING(id)
+            WHERE s.id <= {rows} AND ROW(s.*) IS DISTINCT FROM ROW(d.*)
+            ORDER BY s.id LIMIT 2
+        """)
+        print(f"Different synthetic rows for {variant}:\n{diagnostic}", flush=True)
         raise RuntimeError(f"{variant} destination values differ")
     pg(f"DROP TABLE {table}")
     receipt = {"variant": variant, "group": group, "stage": stage, "seconds": round(seconds, 4),
