@@ -135,7 +135,32 @@ jobs:
             -Dsurefire.failIfNoSpecifiedTests=false '-Dit.test=JdbcPostgresIT#testCopyPreservesSupplementaryCharacters' \
             -Dfailsafe.failIfNoSpecifiedTests=false -DfailIfNoTests=false \
             -pl :connector-jdbc,:connector-jdbc-e2e-part-3 -am -Pci verify
-          rg 'name="testCopyChunksPreserveSurrogatePair' \
+          grep -F 'name="testCopyChunksPreserveSurrogatePair' \
             seatunnel-connectors-v2/connector-jdbc/target/surefire-reports/TEST-*.xml
-          rg 'name="testCopyPreservesSupplementaryCharacters' \
+          grep -F 'name="testCopyPreservesSupplementaryCharacters' \
+            seatunnel-e2e/seatunnel-connector-v2-e2e/connector-jdbc-e2e/connector-jdbc-e2e-part-3/target/failsafe-reports/TEST-*.xml
+  row-type-regression:
+    if: github.repository == 'DanielLeens/seatunnel' && contains(github.event.head_commit.message, '[verify-only]')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 83acd6f2d7006a8f7c6ffc3e4fb871b899fc3227
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Verify the exact optimization on Zeta and real PostgreSQL
+        shell: bash
+        env:
+          RUN_ENGINES: zeta
+        run: |
+          set -euo pipefail
+          ./mvnw -B -nsu -Dmaven.gitcommitid.skip=true -Dskip.ui=true -Dlicense.skipAddThirdParty=true \
+            -DskipUT -DskipIT=false '-Dit.test=JdbcPostgresIT#testAutoGenerateSQL' \
+            -Dfailsafe.failIfNoSpecifiedTests=false -DfailIfNoTests=false \
+            -pl :connector-jdbc,:connector-jdbc-e2e-part-3 -am -Pci verify
+          grep -F 'name="testAutoGenerateSQL' \
             seatunnel-e2e/seatunnel-connector-v2-e2e/connector-jdbc-e2e/connector-jdbc-e2e-part-3/target/failsafe-reports/TEST-*.xml
