@@ -30,7 +30,7 @@ env:
 jobs:
   postgres:
     if: github.repository == 'DanielLeens/seatunnel' && !contains(github.event.head_commit.message, '[verify-only]')
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -99,7 +99,7 @@ jobs:
             cat "$receipt" >> "$GITHUB_STEP_SUMMARY"
           fi
   postgres-regression:
-    if: github.repository == 'DanielLeens/seatunnel'
+    if: github.repository == 'DanielLeens/seatunnel' && !contains(github.event.head_commit.message, '[benchmark-only]')
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
