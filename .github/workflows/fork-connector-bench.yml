@@ -20,7 +20,7 @@
 name: Fork connector ingestion benchmark
 on:
   push:
-    branches: ['codex-connector-bulk-bench-20261202']
+    branches: ['codex-doris-cli-diagnose-20261209']
 permissions:
   contents: read
 jobs:
@@ -91,8 +91,8 @@ jobs:
           do
             curl -fsSL --retry 4 "https://repo.maven.apache.org/maven2/$artifact" -o "$root/lib/${artifact##*/}"
           done
-      - name: Compare the optimized JDBC reader with Zeta REST submission
-        run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference" rest_submission
+      - name: Compare CLI and REST submission to the same Zeta cluster
+        run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference" submission_phases
       - name: Publish reconciled timings
         if: always()
         shell: bash

@@ -31,6 +31,7 @@ import time
 import urllib.request
 import zipfile
 from collections import Counter
+from datetime import datetime, timezone
 from decimal import Decimal
 from statistics import median
 from pathlib import Path
@@ -266,9 +267,10 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     if variant != "reference":
         env["JAVA_TOOL_OPTIONS"] = HEAP_FLAGS
     verify_writer_count = BENCHMARK_MODE == "writer_replicas" and variant == "candidate"
-    use_rest = BENCHMARK_MODE == "rest_submission" and variant == "candidate"
+    use_rest = (BENCHMARK_MODE == "rest_submission" and variant == "candidate") or variant == "rest"
+    collect_phases = BENCHMARK_MODE == "submission_phases" and variant != "reference"
     server_log = JAR_HOME / "logs/seatunnel-engine-server.log"
-    server_log_offset = server_log.stat().st_size if verify_writer_count or use_rest else 0
+    server_log_offset = server_log.stat().st_size if verify_writer_count or use_rest or collect_phases else 0
     if stage == "profile":
         if variant == "reference":
             command.insert(1, f"-XX:StartFlightRecording=settings=profile,filename={recording},dumponexit=true")
@@ -281,6 +283,7 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
             run("jcmd", server_pid, "JFR.start", "name=ingestion", "settings=profile", capture_output=True)
     log_path = ROOT / f"{name}.log"
     with log_path.open("w") as output:
+        started_at = time.time()
         before = time.monotonic()
         if use_rest:
             submit_with_rest(command[command.index("--config") + 1])
@@ -293,10 +296,18 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     if server_pid is not None:
         run("jcmd", server_pid, "JFR.stop", "name=ingestion", f"filename={recording}", capture_output=True)
     log = log_path.read_text(errors="replace")
-    if use_rest:
-        with server_log.open("rb") as stream:
-            stream.seek(server_log_offset)
-            log = stream.read().decode(errors="replace")
+    fresh_server_log = ""
+    if use_rest or collect_phases:
+        deadline = time.monotonic() + 2
+        while True:
+            with server_log.open("rb") as stream:
+                stream.seek(server_log_offset)
+                fresh_server_log = stream.read().decode(errors="replace")
+            if not collect_phases or " to FINISHED." in fresh_server_log or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        if use_rest:
+            log = fresh_server_log
     if return_code:
         lines = log.splitlines()[-35:]
         if variant == "reference":
@@ -309,7 +320,9 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     for name_of_flag, value in (("MaxHeapSize", max_heap), ("InitialHeapSize", initial_heap)):
         if not use_rest and not re.search(rf"{name_of_flag}\s+[:=]+\s*{value}\b", log):
             raise RuntimeError("Unexpected JVM heap configuration")
-    if any(marker in log for marker in ("Failed to flush batch data", "PUBLISH_TIMEOUT", "Publish Timeout")):
+    if any(marker in log + fresh_server_log for marker in (
+        "Failed to flush batch data", "PUBLISH_TIMEOUT", "Publish Timeout",
+    )):
         raise RuntimeError("Unexpected write retry or delayed visibility")
     if TARGET == "es":
         verify_es(name, rows)
@@ -332,12 +345,38 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
         "sink_writers": PARALLELISM * replicas, "jdbc_revision": jdbc_revision,
         "submission": "zeta_rest" if use_rest else "process",
     }
+    if collect_phases:
+        receipt["submission"] = "zeta_rest" if use_rest else "zeta_cli"
+        receipt.update(submission_phases(fresh_server_log, started_at, elapsed))
     print(json.dumps(receipt), flush=True)
     with (ROOT / "results.jsonl").open("a") as output:
         output.write(json.dumps(receipt) + "\n")
     if stage == "profile":
         report_recording(variant, recording, log)
     return elapsed
+
+
+def submission_phases(log, started_at, elapsed):
+    states = {}
+    for line in log.splitlines():
+        match = re.search(
+            r"^(?:\[[^\]]*\]\s+)?(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[.,]\d+).*PhysicalPlan"
+            r".* turned from state \w+ to (RUNNING|FINISHED)\.", line,
+        )
+        if match:
+            states.setdefault(match.group(2), []).append(
+                datetime.fromisoformat(match.group(1).replace(",", "."))
+                .replace(tzinfo=timezone.utc).timestamp()
+            )
+    running, finished = states.get("RUNNING", []), states.get("FINISHED", [])
+    if len(running) != 1 or len(finished) != 1:
+        counts = {key: len(values) for key, values in states.items()}
+        raise RuntimeError(f"Expected one RUNNING and FINISHED transition, observed {counts}")
+    return {
+        "until_running_s": round(running[0] - started_at, 4),
+        "running_to_finished_s": round(finished[0] - running[0], 4),
+        "after_finished_s": round(max(0, started_at + elapsed - finished[0]), 4),
+    }
 
 
 def report_recording(variant, recording, client_log):
@@ -469,8 +508,30 @@ def compare_jdbc_readers():
                         server.terminate()
 
 
+def compare_submission_phases():
+    with (ROOT / "cluster-submission.log").open("w") as output:
+        with start_cluster(output, "-Xms128m -Xmx768m") as server:
+            try:
+                wait_for(port_open)
+                wait_for(lambda: port_open(8080))
+                for stage, order in (
+                    ("warm1", ("cli", "rest", "reference")),
+                    ("warm2", ("reference", "rest", "cli")),
+                    ("r1", ("cli", "rest", "reference")),
+                    ("r2", ("rest", "reference", "cli")),
+                    ("r3", ("reference", "cli", "rest")),
+                ):
+                    for variant in order:
+                        run_job(variant, ROW_COUNT, stage, 40000, True, source_transport="tls")
+            finally:
+                server.terminate()
+
+
 def main():
     initialize()
+    if BENCHMARK_MODE == "submission_phases":
+        compare_submission_phases()
+        return
     if BENCHMARK_MODE == "rest_submission":
         compare_rest_submission()
         return
