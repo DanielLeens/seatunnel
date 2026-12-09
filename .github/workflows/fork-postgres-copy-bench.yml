@@ -62,6 +62,9 @@ jobs:
           set -euo pipefail
           root="$RUNNER_TEMP/postgres-copy"
           runtime="$root/seatunnel"
+          executor=seatunnel-connectors-v2/connector-jdbc/src/main/java/org/apache/seatunnel/connectors/seatunnel/jdbc/internal/executor/CopyManagerBatchStatementExecutor.java
+          git fetch --depth=1 --no-tags https://github.com/DanielLeens/seatunnel.git ec189b5a1b0acee724c71e94d30dc28d623d9e67
+          git checkout ec189b5a1b0acee724c71e94d30dc28d623d9e67 -- "$executor"
           mkdir -p "$runtime"/{bin,config,starter,connectors,lib,logs}
           maven_flags=(-B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true -Dlicense.skipAddThirdParty=true -Dskip.spotless=true)
           ./mvnw "${maven_flags[@]}" -pl :seatunnel-starter,:connector-jdbc -am package
@@ -80,8 +83,7 @@ jobs:
           do
             curl -fsSL --retry 4 "https://repo.maven.apache.org/maven2/$artifact" -o "$runtime/lib/${artifact##*/}"
           done
-          candidate=seatunnel-connectors-v2/connector-jdbc/src/main/java/org/apache/seatunnel/connectors/seatunnel/jdbc/internal/executor/CopyManagerBatchStatementExecutor.java
-          python3 - "$candidate" <<'PY'
+          python3 - "$executor" <<'PY'
           import pathlib
           import sys
           path = pathlib.Path(sys.argv[1])
@@ -109,3 +111,30 @@ jobs:
           if [[ -f "$receipt" ]]; then
             cat "$receipt" >> "$GITHUB_STEP_SUMMARY"
           fi
+  unicode-regression:
+    if: github.repository == 'DanielLeens/seatunnel'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ec189b5a1b0acee724c71e94d30dc28d623d9e67
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Verify the exact fix on Zeta and real PostgreSQL
+        shell: bash
+        env:
+          RUN_ENGINES: zeta
+        run: |
+          set -euo pipefail
+          ./mvnw -B -nsu -Dmaven.gitcommitid.skip=true -Dskip.ui=true -Dlicense.skipAddThirdParty=true \
+            -DskipUT=false -DskipIT=false -Dtest=CopyManagerBatchStatementExecutorTest \
+            -Dsurefire.failIfNoSpecifiedTests=false '-Dit.test=JdbcPostgresIT#testCopyPreservesSupplementaryCharacters' \
+            -Dfailsafe.failIfNoSpecifiedTests=false -pl :connector-jdbc,:connector-jdbc-e2e-part-3 -am -Pci verify
+          rg 'name="testCopyChunksPreserveSurrogatePair' \
+            seatunnel-connectors-v2/connector-jdbc/target/surefire-reports/TEST-*.xml
+          rg 'name="testCopyPreservesSupplementaryCharacters' \
+            seatunnel-e2e/seatunnel-connector-v2-e2e/connector-jdbc-e2e/connector-jdbc-e2e-part-3/target/failsafe-reports/TEST-*.xml
