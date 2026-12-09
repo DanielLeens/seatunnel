@@ -1,0 +1,111 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+name: Fork PostgreSQL COPY benchmark
+on:
+  push:
+    branches: [codex-postgres-copy-bench-20261209]
+permissions:
+  contents: read
+jobs:
+  postgres:
+    if: github.repository == 'DanielLeens/seatunnel'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: apache/seatunnel
+          ref: d0b6cc7b4297b3d1df88cee5091852db03f3e744
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Prepare the standalone comparison distribution
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/postgres-copy"
+          mkdir -p "$root/reference"
+          gh api 'repositories/117965972/readme?ref=d9fe5225662bd50a6766a4b1521c5217636c1c6b' --jq .content | base64 -d > "$root/reference-readme"
+          bundle_url="$(python3 -c 'import re,sys; print(re.search(r"https://[^\s)]+/202308/[^\s)]+\.tar\.gz", open(sys.argv[1]).read()).group())' "$root/reference-readme")"
+          curl -fsSL --retry 4 --connect-timeout 20 --max-time 300 "$bundle_url" -o "$root/reference.tar.gz"
+          sha256sum "$root/reference.tar.gz" | cut -d' ' -f1
+          tar -xzf "$root/reference.tar.gz" -C "$root/reference" --strip-components=1
+      - name: Build the current and proposed COPY executors
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/postgres-copy"
+          runtime="$root/seatunnel"
+          mkdir -p "$runtime"/{bin,config,starter,connectors,lib,logs}
+          maven_flags=(-B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true -Dlicense.skipAddThirdParty=true -Dskip.spotless=true)
+          ./mvnw "${maven_flags[@]}" -pl :seatunnel-starter,:connector-jdbc -am package
+          cp seatunnel-core/seatunnel-starter/src/main/bin/*.sh "$runtime/bin/"
+          cp -R config/. "$runtime/config/"
+          cp seatunnel-core/seatunnel-starter/target/seatunnel-starter.jar "$runtime/starter/"
+          cp plugin-mapping.properties "$runtime/connectors/"
+          cp seatunnel-connectors-v2/connector-jdbc/target/connector-jdbc-*-2.12.15.jar "$root/current.jar"
+          sed -i -e 's/^-Xms.*/-Xms64m/' -e 's/^-Xmx.*/-Xmx256m/' "$runtime/config/jvm_client_options"
+          sed -i -e '/^-Xms/d' -e '/^-Xmx/d' "$runtime/config/jvm_options"
+          for artifact in \
+            org/postgresql/postgresql/42.4.3/postgresql-42.4.3.jar \
+            com/google/code/gson/gson/2.8.9/gson-2.8.9.jar \
+            org/apache/hadoop/hadoop-client-api/3.3.4/hadoop-client-api-3.3.4.jar \
+            org/apache/hadoop/hadoop-client-runtime/3.3.4/hadoop-client-runtime-3.3.4.jar
+          do
+            curl -fsSL --retry 4 "https://repo.maven.apache.org/maven2/$artifact" -o "$runtime/lib/${artifact##*/}"
+          done
+          candidate=seatunnel-connectors-v2/connector-jdbc/src/main/java/org/apache/seatunnel/connectors/seatunnel/jdbc/internal/executor/CopyManagerBatchStatementExecutor.java
+          python3 - "$candidate" <<'PY'
+          import pathlib
+          import sys
+          path = pathlib.Path(sys.argv[1])
+          source = path.read_text()
+          for old, new in (
+              ('private final TableSchema tableSchema;', 'private final SeaTunnelRowType rowType;'),
+              ('this.tableSchema = tableSchema;', 'this.rowType = tableSchema.toPhysicalRowDataType();'),
+              ('        SeaTunnelRowType rowType = tableSchema.toPhysicalRowDataType();\n', ''),
+          ):
+              if source.count(old) != 1:
+                  raise SystemExit(f'Unexpected baseline: {old}')
+              source = source.replace(old, new)
+          path.write_text(source)
+          PY
+          ./mvnw "${maven_flags[@]}" -pl :connector-jdbc -am package
+          cp seatunnel-connectors-v2/connector-jdbc/target/connector-jdbc-*-2.12.15.jar "$root/candidate.jar"
+          test "$(sha256sum "$root/current.jar" | cut -d' ' -f1)" != "$(sha256sum "$root/candidate.jar" | cut -d' ' -f1)"
+      - name: Compare and reconcile million-row PostgreSQL jobs
+        run: python3 tools/benchmarks/connector-bulk/run-postgres-copy.py
+      - name: Publish reconciled timings
+        if: always()
+        shell: bash
+        run: |
+          receipt="$RUNNER_TEMP/postgres-copy/results.jsonl"
+          if [[ -f "$receipt" ]]; then
+            cat "$receipt" >> "$GITHUB_STEP_SUMMARY"
+          fi
