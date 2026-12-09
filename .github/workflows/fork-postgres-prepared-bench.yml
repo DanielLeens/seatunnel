@@ -1,0 +1,131 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+
+name: Fork PostgreSQL prepared batch benchmark
+on:
+  push:
+    branches: [codex-postgres-prepared-bench-20261209]
+permissions:
+  contents: read
+env:
+  BASELINE: 58dae6cd3b2ce609dea0d54d43d50d5524beefa5
+  CANDIDATE: 8dfb2dca46c7420b4e69d64ef41b987c6a90866e
+jobs:
+  postgres:
+    if: github.repository == 'DanielLeens/seatunnel' && !contains(github.event.head_commit.message, '[verify-only]')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASELINE }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Build and stage the baseline and candidate JDBC JARs
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/postgres-prepared"
+          runtime="$root/seatunnel"
+          converter=seatunnel-connectors-v2/connector-jdbc/src/main/java/org/apache/seatunnel/connectors/seatunnel/jdbc/internal/dialect/psql/PostgresJdbcRowConverter.java
+          test "$(git rev-parse "$CANDIDATE^")" = "$BASELINE"
+          test "$(git diff --name-only "$BASELINE" "$CANDIDATE" -- seatunnel-connectors-v2/connector-jdbc/src/main)" = "$converter"
+          git show "$CANDIDATE:$converter" > "$RUNNER_TEMP/postgres-converter.java"
+          cd source
+          test "$(git rev-parse HEAD)" = "$BASELINE"
+          mkdir -p "$runtime"/{bin,config,starter,connectors,lib,logs}
+          flags=(-B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true -Dlicense.skipAddThirdParty=true -Dskip.spotless=true)
+          ./mvnw "${flags[@]}" -pl :seatunnel-starter,:connector-jdbc -am package
+          cp seatunnel-core/seatunnel-starter/src/main/bin/*.sh "$runtime/bin/"
+          cp -R config/. "$runtime/config/"
+          cp seatunnel-core/seatunnel-starter/target/seatunnel-starter.jar "$runtime/starter/"
+          cp plugin-mapping.properties "$runtime/connectors/"
+          cp seatunnel-connectors-v2/connector-jdbc/target/connector-jdbc-*-2.12.15.jar "$root/current.jar"
+          sed -i -e 's/^-Xms.*/-Xms64m/' -e 's/^-Xmx.*/-Xmx256m/' "$runtime/config/jvm_client_options"
+          sed -i -e '/^-Xms/d' -e '/^-Xmx/d' "$runtime/config/jvm_options"
+          for artifact in \
+            org/postgresql/postgresql/42.4.3/postgresql-42.4.3.jar \
+            com/google/code/gson/gson/2.8.9/gson-2.8.9.jar \
+            org/apache/hadoop/hadoop-client-api/3.3.4/hadoop-client-api-3.3.4.jar \
+            org/apache/hadoop/hadoop-client-runtime/3.3.4/hadoop-client-runtime-3.3.4.jar
+          do
+            curl -fsSL --retry 4 "https://repo.maven.apache.org/maven2/$artifact" -o "$runtime/lib/${artifact##*/}"
+          done
+          cp "$RUNNER_TEMP/postgres-converter.java" "$converter"
+          ./mvnw "${flags[@]}" -pl :connector-jdbc -am package
+          cp seatunnel-connectors-v2/connector-jdbc/target/connector-jdbc-*-2.12.15.jar "$root/candidate.jar"
+          class_file="${converter#*src/main/java/}"
+          class_file="${class_file%.java}.class"
+          unzip -p "$root/current.jar" "$class_file" > "$root/current.class"
+          unzip -p "$root/candidate.jar" "$class_file" > "$root/candidate.class"
+          if cmp -s "$root/current.class" "$root/candidate.class"; then
+            echo 'Candidate converter bytecode matches the baseline' >&2
+            exit 1
+          fi
+          sha256sum "$root/current.jar" "$root/candidate.jar"
+      - name: Compare and reconcile three million-row pairs
+        run: python3 tools/benchmarks/connector-bulk/run-postgres-prepared.py
+      - name: Publish reconciled timings
+        if: always()
+        shell: bash
+        run: |
+          receipt="$RUNNER_TEMP/postgres-prepared/results.jsonl"
+          if [[ -f "$receipt" ]]; then
+            cat "$receipt" >> "$GITHUB_STEP_SUMMARY"
+          fi
+  postgres-regression:
+    if: github.repository == 'DanielLeens/seatunnel'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Verify the exact optimization with Java 11 and real PostgreSQL
+        shell: bash
+        env:
+          RUN_ENGINES: zeta
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          ./mvnw -B -nsu -Dmaven.gitcommitid.skip=true -Dskip.ui=true -Dlicense.skipAddThirdParty=true \
+            -DskipUT=false -DskipIT=false '-Dtest=PostgresJdbcRowConverterTest,CockroachDBDialectTest' \
+            -Dsurefire.failIfNoSpecifiedTests=false '-Dit.test=JdbcPostgresIT#testAutoGenerateSQL' \
+            -Dfailsafe.failIfNoSpecifiedTests=false -DfailIfNoTests=false \
+            -pl :connector-jdbc,:connector-jdbc-e2e-part-3 -am -Pci verify
+          unit_reports=seatunnel-connectors-v2/connector-jdbc/target/surefire-reports
+          grep -F 'name="testReadUsesCurrentSplitSchema' "$unit_reports"/TEST-*PostgresJdbcRowConverterTest.xml
+          grep -F 'name="testWriteUsesCurrentSourceTypeForSameFieldName' "$unit_reports"/TEST-*PostgresJdbcRowConverterTest.xml
+          test -f "$(printf '%s' "$unit_reports"/TEST-*CockroachDBDialectTest.xml)"
+          grep -F 'name="testAutoGenerateSQL' \
+            seatunnel-e2e/seatunnel-connector-v2-e2e/connector-jdbc-e2e/connector-jdbc-e2e-part-3/target/failsafe-reports/TEST-*.xml
