@@ -28,7 +28,7 @@ env:
   CANDIDATE: ff119f7596ef8bd0d7a6c44627a2e72f187e3957
 jobs:
   ingestion:
-    if: github.repository == 'DanielLeens/seatunnel'
+    if: github.repository == 'DanielLeens/seatunnel' && !contains(github.event.head_commit.message, '[verify-only]')
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     strategy:
@@ -157,7 +157,7 @@ jobs:
           ./mvnw -B -nsu -Dmaven.gitcommitid.skip=true -Dskip.ui=true -Dlicense.skipAddThirdParty=true \
             -DskipUT=false -DskipIT '-Dtest=JobPluginClasspathHelperTest,MultipleTableJobConfigParserTest' \
             -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false \
-            -pl :seatunnel-engine-core,:seatunnel-engine-client -am -Pci test
+            -pl :seatunnel-engine-core,:seatunnel-engine-client -am -Pci verify
           grep -F 'name="sharesResolvedPathsBetweenClassLoaderAndActions' \
             seatunnel-engine/seatunnel-engine-core/target/surefire-reports/TEST-*JobPluginClasspathHelperTest.xml
           grep -F 'name="retriesWhenOnlyDependencyJarsArePresent' \
