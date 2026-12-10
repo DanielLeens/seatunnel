@@ -1,0 +1,90 @@
+{
+  "core": {
+    "container": {
+      "job": {
+        "sleepInterval": 1000
+      }
+    }
+  },
+  "job": {
+    "setting": {
+      "speed": {
+        "channel": 1
+      },
+      "errorLimit": {
+        "record": 0,
+        "percentage": 0.0
+      }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "mysqlreader",
+          "parameter": {
+            "username": "root",
+            "password": "fixture-only",
+            "connection": [
+              {
+                "jdbcUrl": [
+                  "jdbc:mysql://127.0.0.1:3306/bench_local?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC"
+                ],
+                "querySql": [
+                  "SELECT id AS id,small_value AS small_value,int_value AS int_value,big_value AS big_value,CAST(decimal_value AS CHAR) AS decimal_value,float_value AS float_value,double_value AS double_value,CAST(boolean_value AS SIGNED) AS boolean_value,ascii_value AS ascii_value,unicode_value AS unicode_value,empty_value AS empty_value,nullable_value AS nullable_value,CAST(date_value AS CHAR) AS date_value,CAST(time_value AS CHAR) AS time_value,CAST(timestamp_value AS CHAR) AS timestamp_value,TO_BASE64(binary_hex) AS binary_hex,clob_value AS clob_value,nclob_value AS nclob_value,json_text AS json_text FROM bench_source WHERE id <= 1000"
+                ]
+              }
+            ]
+          }
+        },
+        "writer": {
+          "name": "doriswriter",
+          "parameter": {
+            "username": "root",
+            "password": "",
+            "column": [
+              "id",
+              "small_value",
+              "int_value",
+              "big_value",
+              "decimal_value",
+              "float_value",
+              "double_value",
+              "boolean_value",
+              "ascii_value",
+              "unicode_value",
+              "empty_value",
+              "nullable_value",
+              "date_value",
+              "time_value",
+              "timestamp_value",
+              "binary_hex",
+              "clob_value",
+              "nclob_value",
+              "json_text"
+            ],
+            "loadUrl": [
+              "127.0.0.1:8030"
+            ],
+            "connection": [
+              {
+                "jdbcUrl": "jdbc:mysql://127.0.0.1:9030/local_benchmark",
+                "selectedDatabase": "local_benchmark",
+                "table": [
+                  "smoke_full_compare"
+                ]
+              }
+            ],
+            "maxBatchRows": 1000,
+            "batchSize": 16777216,
+            "labelPrefix": "local_smoke_",
+            "loadProps": {
+              "format": "json",
+              "strip_outer_array": "true",
+              "strict_mode": "true",
+              "max_filter_ratio": "0"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

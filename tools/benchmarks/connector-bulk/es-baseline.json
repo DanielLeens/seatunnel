@@ -1,0 +1,165 @@
+{
+  "core": {
+    "container": {
+      "job": {
+        "sleepInterval": 1000
+      }
+    }
+  },
+  "job": {
+    "setting": {
+      "speed": {
+        "channel": 1
+      },
+      "errorLimit": {
+        "record": 0,
+        "percentage": 0.0
+      }
+    },
+    "content": [
+      {
+        "reader": {
+          "name": "mysqlreader",
+          "parameter": {
+            "username": "root",
+            "password": "fixture-only",
+            "connection": [
+              {
+                "jdbcUrl": [
+                  "jdbc:mysql://127.0.0.1:3306/bench_local?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC"
+                ],
+                "querySql": [
+                  "SELECT id AS id,small_value AS small_value,int_value AS int_value,big_value AS big_value,CAST(decimal_value AS CHAR) AS decimal_value,float_value AS float_value,double_value AS double_value,CAST(boolean_value AS SIGNED) AS boolean_value,ascii_value AS ascii_value,unicode_value AS unicode_value,empty_value AS empty_value,nullable_value AS nullable_value,CAST(date_value AS CHAR) AS date_value,CAST(time_value AS CHAR) AS time_value,CAST(timestamp_value AS CHAR) AS timestamp_value,TO_BASE64(binary_hex) AS binary_hex,clob_value AS clob_value,nclob_value AS nclob_value,json_text AS json_text FROM bench_source WHERE id <= 1000"
+                ]
+              }
+            ]
+          }
+        },
+        "writer": {
+          "name": "elasticsearchwriter",
+          "parameter": {
+            "endpoint": "http://127.0.0.1:9200",
+            "username": "",
+            "password": "",
+            "index": "local_smoke_compare",
+            "indexType": "_doc",
+            "esVersion": 8,
+            "column": [
+              {
+                "name": "id",
+                "type": "long"
+              },
+              {
+                "name": "small_value",
+                "type": "short"
+              },
+              {
+                "name": "int_value",
+                "type": "integer"
+              },
+              {
+                "name": "big_value",
+                "type": "long"
+              },
+              {
+                "name": "decimal_value",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              },
+              {
+                "name": "float_value",
+                "type": "float"
+              },
+              {
+                "name": "double_value",
+                "type": "double"
+              },
+              {
+                "name": "boolean_value",
+                "type": "long"
+              },
+              {
+                "name": "ascii_value",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              },
+              {
+                "name": "unicode_value",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              },
+              {
+                "name": "empty_value",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              },
+              {
+                "name": "nullable_value",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              },
+              {
+                "name": "date_value",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              },
+              {
+                "name": "time_value",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              },
+              {
+                "name": "timestamp_value",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              },
+              {
+                "name": "binary_hex",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              },
+              {
+                "name": "clob_value",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              },
+              {
+                "name": "nclob_value",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              },
+              {
+                "name": "json_text",
+                "type": "keyword",
+                "index": false,
+                "doc_values": false
+              }
+            ],
+            "batchSize": 1000,
+            "trySize": 1,
+            "tryInterval": 100,
+            "retryTimes": 1,
+            "sleepTimeInMilliSecond": 100,
+            "compress": false,
+            "discovery": false,
+            "truncate": false,
+            "enableWriteNull": true,
+            "ignoreWriteError": false,
+            "ignoreParseError": false
+          }
+        }
+      }
+    ]
+  }
+}

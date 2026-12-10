@@ -1,0 +1,165 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+name: Fork Doris CLI classpath comparison
+on:
+  push:
+    branches: ['codex-doris-cli-classpath-bench-20261210']
+permissions:
+  contents: read
+env:
+  BASELINE: e6ff053c04664339559c6f474a7c25467b431025
+  CANDIDATE: ff119f7596ef8bd0d7a6c44627a2e72f187e3957
+jobs:
+  ingestion:
+    if: github.repository == 'DanielLeens/seatunnel'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        connector: [doris]
+    env:
+      CONNECTOR: ${{ matrix.connector }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASELINE }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Prepare upstream reference distribution
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/connector-bulk"
+          mkdir -p "$root/reference"
+          gh api 'repositories/117965972/readme?ref=d9fe5225662bd50a6766a4b1521c5217636c1c6b' \
+            --jq .content | base64 -d > "$root/reference-readme"
+          bundle_url="$(python3 -c 'import re,sys; print(re.search(r"https://[^\s)]+/202308/[^\s)]+\.tar\.gz", open(sys.argv[1]).read()).group())' "$root/reference-readme")"
+          curl -fsSL --retry 4 --connect-timeout 20 "$bundle_url" -o "$root/reference.tar.gz"
+          sha256sum "$root/reference.tar.gz" | cut -d' ' -f1
+          tar -xzf "$root/reference.tar.gz" -C "$root/reference" --strip-components=1
+          rm "$root/reference.tar.gz" "$root/reference-readme"
+      - name: Build the benchmark candidate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          module=connector-doris
+          root="$RUNNER_TEMP/connector-bulk/seatunnel"
+          parsing=seatunnel-engine/seatunnel-engine-core/src/main/java/org/apache/seatunnel/engine/core/parse
+          test "$(git rev-parse "$CANDIDATE^")" = "$BASELINE"
+          git diff "$BASELINE" "$CANDIDATE" -- "$parsing" > "$RUNNER_TEMP/cli-candidate.patch"
+          cd source
+          test "$(git rev-parse HEAD)" = "$BASELINE"
+          git fetch --no-tags origin a3a0883307e21f6824e097db8457d00b958331f7
+          doris=seatunnel-connectors-v2/connector-doris/src/main/java/org/apache/seatunnel/connectors/doris/serialize/SeaTunnelRowSerializerFactory.java
+          git checkout a3a0883307e2 -- "$doris"
+          test "$(gh api repos/apache/seatunnel/pulls/13678 --jq .head.sha)" = 81b2b7cbaa510a5bd3a981116937c5b58f488bcb
+          gh pr diff 13678 --repo apache/seatunnel > "$RUNNER_TEMP/jdbc-reader.patch"
+          test "$(gh api repos/apache/seatunnel/pulls/13678 --jq .head.sha)" = 81b2b7cbaa510a5bd3a981116937c5b58f488bcb
+          git apply --include='seatunnel-connectors-v2/connector-jdbc/src/main/java/*' "$RUNNER_TEMP/jdbc-reader.patch"
+          python3 ../tools/benchmarks/connector-bulk/instrument-cli.py
+          ./mvnw -B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true \
+            -Dlicense.skipAddThirdParty=true -Dskip.spotless=true \
+            -pl :seatunnel-starter,:connector-jdbc,:"$module" -am package
+          root="$RUNNER_TEMP/connector-bulk/seatunnel"
+          mkdir -p "$root"/{bin,config,starter,connectors,lib,logs}
+          cp seatunnel-core/seatunnel-starter/src/main/bin/*.sh "$root/bin/"
+          cp -R config/. "$root/config/"
+          cp seatunnel-core/seatunnel-starter/target/seatunnel-starter.jar "$root/starter/"
+          cp seatunnel-connectors-v2/connector-jdbc/target/connector-jdbc-*-2.12.15.jar "$root/connectors/"
+          cp seatunnel-connectors-v2/"$module"/target/"$module"-*-2.12.15.jar "$root/connectors/"
+          cp plugin-mapping.properties "$root/connectors/"
+          git checkout HEAD -- seatunnel-core/seatunnel-starter/src/main seatunnel-engine/seatunnel-engine-client/src/main "$parsing/MultipleTableJobConfigParser.java"
+          git apply "$RUNNER_TEMP/cli-candidate.patch"
+          python3 ../tools/benchmarks/connector-bulk/instrument-cli.py
+          ./mvnw -B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true \
+            -Dlicense.skipAddThirdParty=true -Dskip.spotless=true -pl :seatunnel-starter -am package
+          cp seatunnel-core/seatunnel-starter/target/seatunnel-starter.jar "$root/starter/seatunnel-starter-candidate.jar"
+          sed 's@/starter/seatunnel-starter.jar@/starter/seatunnel-starter-candidate.jar@' \
+            "$root/bin/seatunnel.sh" > "$root/bin/seatunnel-candidate.sh"
+          parser="${parsing#*src/main/java/}/MultipleTableJobConfigParser.class"
+          for variant in seatunnel-starter seatunnel-starter-candidate; do
+            unzip -p "$root/starter/$variant.jar" "$parser" > "$RUNNER_TEMP/$variant.class"
+          done
+          if cmp -s "$RUNNER_TEMP/seatunnel-starter.class" "$RUNNER_TEMP/seatunnel-starter-candidate.class"; then
+            echo 'Candidate parser bytecode matches the baseline' >&2
+            exit 1
+          fi
+          sed -i -e 's/^-Xms.*/-Xms64m/' -e 's/^-Xmx.*/-Xmx256m/' "$root/config/jvm_client_options"
+          sed -i -e '/^-Xms/d' -e '/^-Xmx/d' "$root/config/jvm_options"
+          for artifact in \
+            com/mysql/mysql-connector-j/8.0.33/mysql-connector-j-8.0.33.jar \
+            com/google/code/gson/gson/2.8.9/gson-2.8.9.jar \
+            org/apache/hadoop/hadoop-client-api/3.3.4/hadoop-client-api-3.3.4.jar \
+            org/apache/hadoop/hadoop-client-runtime/3.3.4/hadoop-client-runtime-3.3.4.jar
+          do
+            curl -fsSL --retry 4 "https://repo.maven.apache.org/maven2/$artifact" -o "$root/lib/${artifact##*/}"
+          done
+      - name: Compare stock and optimized CLI clients on the same Zeta cluster
+        run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference" cli_compare
+      - name: Publish reconciled timings
+        if: always()
+        shell: bash
+        run: |
+          receipts="$RUNNER_TEMP/connector-bulk/results.jsonl"
+          if [[ -f "$receipts" ]]; then
+            printf '### %s\n\n```json\n' "$CONNECTOR" >> "$GITHUB_STEP_SUMMARY"
+            cat "$receipts" >> "$GITHUB_STEP_SUMMARY"
+            printf '```\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+  parser-regression:
+    if: github.repository == 'DanielLeens/seatunnel'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Run the exact-head parser and classpath tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          ./mvnw -B -nsu -Dmaven.gitcommitid.skip=true -Dskip.ui=true -Dlicense.skipAddThirdParty=true \
+            -DskipUT=false -DskipIT '-Dtest=JobPluginClasspathHelperTest,MultipleTableJobConfigParserTest' \
+            -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false \
+            -pl :seatunnel-engine-core,:seatunnel-engine-client -am -Pci test
+          grep -F 'name="sharesResolvedPathsBetweenClassLoaderAndActions' \
+            seatunnel-engine/seatunnel-engine-core/target/surefire-reports/TEST-*JobPluginClasspathHelperTest.xml
+          grep -F 'name="retriesWhenOnlyDependencyJarsArePresent' \
+            seatunnel-engine/seatunnel-engine-core/target/surefire-reports/TEST-*JobPluginClasspathHelperTest.xml
+          test -f "$(printf '%s' seatunnel-engine/seatunnel-engine-client/target/surefire-reports/TEST-*MultipleTableJobConfigParserTest.xml)"
