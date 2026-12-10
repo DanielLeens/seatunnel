@@ -17,10 +17,10 @@
 # under the License.
 #
 
-name: Fork connector ingestion benchmark
+name: Fork Doris submission client comparison
 on:
   push:
-    branches: ['codex-doris-cli-detail-20261210']
+    branches: ['codex-doris-rest-clients-bench-20261210']
 permissions:
   contents: read
 jobs:
@@ -42,21 +42,16 @@ jobs:
         with:
           distribution: temurin
           java-version: '11'
-      - name: Prepare upstream reference distribution
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare the client dependencies
         shell: bash
         run: |
           set -euo pipefail
-          root="$RUNNER_TEMP/connector-bulk"
-          mkdir -p "$root/reference"
-          gh api 'repositories/117965972/readme?ref=d9fe5225662bd50a6766a4b1521c5217636c1c6b' \
-            --jq .content | base64 -d > "$root/reference-readme"
-          bundle_url="$(python3 -c 'import re,sys; print(re.search(r"https://[^\s)]+/202308/[^\s)]+\.tar\.gz", open(sys.argv[1]).read()).group())' "$root/reference-readme")"
-          curl -fsSL --retry 4 --connect-timeout 20 "$bundle_url" -o "$root/reference.tar.gz"
-          sha256sum "$root/reference.tar.gz" | cut -d' ' -f1
-          tar -xzf "$root/reference.tar.gz" -C "$root/reference" --strip-components=1
-          rm "$root/reference.tar.gz" "$root/reference-readme"
+          python3 -m pip install 'httpx==0.28.1'
+          command -v jq
+          test -x /usr/bin/time
       - name: Build the benchmark candidate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -92,8 +87,23 @@ jobs:
           do
             curl -fsSL --retry 4 "https://repo.maven.apache.org/maven2/$artifact" -o "$root/lib/${artifact##*/}"
           done
-      - name: Measure CLI startup, job preparation, and submission on the same Zeta cluster
-        run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference" submission_phases
+      - name: Prepare the minimal Java REST launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          runtime="$RUNNER_TEMP/connector-bulk/seatunnel"
+          mkdir -p "$RUNNER_TEMP/bench-rest-classes"
+          javac -cp "$runtime/lib/gson-2.8.9.jar" -d "$RUNNER_TEMP/bench-rest-classes" \
+            tools/benchmarks/connector-bulk/BenchRestClient.java
+          jar cf "$runtime/starter/seatunnel-rest-client.jar" -C "$RUNNER_TEMP/bench-rest-classes" .
+          sed -e 's@/starter/seatunnel-starter.jar@/starter/seatunnel-rest-client.jar@' \
+              -e 's@org.apache.seatunnel.core.starter.seatunnel.SeaTunnelClient@BenchRestClient@' \
+            "$runtime/bin/seatunnel.sh" > "$runtime/bin/seatunnel-java-rest.sh"
+      - name: Compare five clients in three million-row rounds
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tools/seatunnel-python-sdk:${{ github.workspace }}/seatunnel-cli
+          NO_PROXY: 127.0.0.1,localhost
+        run: python3 tools/benchmarks/connector-bulk/compare-rest-clients.py "$CONNECTOR" /dev/null
       - name: Publish reconciled timings
         if: always()
         shell: bash

@@ -26,6 +26,7 @@ on:
       - 'codex-connector-bulk-bench-20261202'
       - 'codex-doris-cli-diagnose-20261209'
       - 'codex-doris-cli-detail-20261210'
+      - 'codex-doris-rest-clients-bench-20261210'
   # Lets a contributor start the build by hand from their fork's Actions tab when
   # GitHub does not create a run for a push (e.g. a lost push event); the scheduled
   # Update build status workflow then adopts the run for the PR's Build check.
