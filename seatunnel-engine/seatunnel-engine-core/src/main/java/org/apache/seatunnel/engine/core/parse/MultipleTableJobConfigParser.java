@@ -19,7 +19,6 @@ package org.apache.seatunnel.engine.core.parse;
 
 import org.apache.seatunnel.shade.com.google.common.annotations.VisibleForTesting;
 import org.apache.seatunnel.shade.com.google.common.base.Preconditions;
-import org.apache.seatunnel.shade.com.google.common.collect.Lists;
 import org.apache.seatunnel.shade.com.typesafe.config.Config;
 import org.apache.seatunnel.shade.com.typesafe.config.ConfigValue;
 import org.apache.seatunnel.shade.com.typesafe.config.ConfigValueType;
@@ -54,7 +53,6 @@ import org.apache.seatunnel.api.table.type.SeaTunnelDataType;
 import org.apache.seatunnel.api.transform.SeaTunnelTransform;
 import org.apache.seatunnel.common.Constants;
 import org.apache.seatunnel.common.config.TypesafeConfigUtils;
-import org.apache.seatunnel.common.constants.CollectionConstants;
 import org.apache.seatunnel.common.constants.JobMode;
 import org.apache.seatunnel.common.constants.PluginType;
 import org.apache.seatunnel.common.exception.SeaTunnelRuntimeException;
@@ -74,7 +72,6 @@ import org.apache.seatunnel.engine.core.job.ConnectorJarIdentifier;
 import org.apache.seatunnel.engine.core.job.JobPipelineCheckpointData;
 import org.apache.seatunnel.plugin.discovery.seatunnel.SeaTunnelSinkPluginDiscovery;
 import org.apache.seatunnel.plugin.discovery.seatunnel.SeaTunnelSourcePluginDiscovery;
-import org.apache.seatunnel.plugin.discovery.seatunnel.SeaTunnelTransformPluginDiscovery;
 
 import org.apache.commons.collections4.CollectionUtils;
 
@@ -135,6 +132,7 @@ public class MultipleTableJobConfigParser {
     private final List<JobPipelineCheckpointData> pipelineCheckpoints;
     private final List<MultiTableFailedTable> failedTables = new ArrayList<>();
     private final List<MultiTableFailedTable> sourceFailedTables = new ArrayList<>();
+    private JobPluginClasspathHelper.ConnectorJars connectorJars;
 
     private final MetadataConfig metaDataConfig;
 
@@ -214,6 +212,15 @@ public class MultipleTableJobConfigParser {
     }
 
     public ImmutablePair<List<Action>, Set<URL>> parse(ClassLoaderService classLoaderService) {
+        connectorJars = new JobPluginClasspathHelper.ConnectorJars();
+        try {
+            return parseJob(classLoaderService);
+        } finally {
+            connectorJars = null;
+        }
+    }
+
+    private ImmutablePair<List<Action>, Set<URL>> parseJob(ClassLoaderService classLoaderService) {
         failedTables.clear();
         sourceFailedTables.clear();
         this.fillJobConfigAndCommonJars();
@@ -340,7 +347,7 @@ public class MultipleTableJobConfigParser {
      * and the normal runtime parse path use the same discovery contract.
      */
     private List<URL> getConnectorJarList(List<? extends Config> configs, PluginType type) {
-        return JobPluginClasspathHelper.connectorJarList(configs, type, commonPluginJars);
+        return connectorJars.forConfigs(configs, type, commonPluginJars);
     }
 
     private void fillUsedFactoryUrls(List<Action> actions, Set<URL> result) {
@@ -419,7 +426,7 @@ public class MultipleTableJobConfigParser {
         sourceFailedTables.addAll(discoveryFailedTables);
 
         Set<URL> factoryUrls = new HashSet<>();
-        factoryUrls.addAll(getSourcePluginJarPaths(sourceConfig));
+        factoryUrls.addAll(getPluginJarPaths(PluginType.SOURCE, factoryId));
 
         List<Tuple2<CatalogTable, Action>> actions = new ArrayList<>();
         long id = idGenerator.getNextId();
@@ -486,7 +493,7 @@ public class MultipleTableJobConfigParser {
         final String factoryId = getFactoryId(readonlyConfig);
         // get jar urls
         Set<URL> jarUrls = new HashSet<>();
-        jarUrls.addAll(getTransformPluginJarPaths(config));
+        jarUrls.addAll(getPluginJarPaths(PluginType.TRANSFORM, factoryId));
         final List<String> inputIds = getInputIds(readonlyConfig);
 
         List<Tuple2<CatalogTable, Action>> inputs =
@@ -652,7 +659,7 @@ public class MultipleTableJobConfigParser {
         // get jar urls
         Set<URL> jarUrls = new HashSet<>();
         if (!DryRunSampleConfig.isEnabled(jobConfig.getEnvOptions())) {
-            jarUrls.addAll(getSinkPluginJarPaths(sinkConfig));
+            jarUrls.addAll(getPluginJarPaths(PluginType.SINK, factoryId));
         }
         List<SinkAction<?, ?, ?, ?>> sinkActions = new ArrayList<>();
         int failedTableStartIndex = failedTables.size();
@@ -922,43 +929,12 @@ public class MultipleTableJobConfigParser {
         return new RuntimeException(error);
     }
 
-    private List<URL> getSourcePluginJarPaths(Config sourceConfig) {
-        SeaTunnelSourcePluginDiscovery sourcePluginDiscovery = new SeaTunnelSourcePluginDiscovery();
-        PluginIdentifier pluginIdentifier =
-                PluginIdentifier.of(
-                        CollectionConstants.SEATUNNEL_PLUGIN,
-                        CollectionConstants.SOURCE_PLUGIN,
-                        sourceConfig.getString(CollectionConstants.PLUGIN_NAME));
-        List<URL> pluginJarPaths =
-                sourcePluginDiscovery.getPluginJarAndDependencyPaths(
-                        Lists.newArrayList(pluginIdentifier));
-        return pluginJarPaths;
-    }
-
-    private List<URL> getTransformPluginJarPaths(Config transformConfig) {
-        SeaTunnelTransformPluginDiscovery transformPluginDiscovery =
-                new SeaTunnelTransformPluginDiscovery();
-        PluginIdentifier pluginIdentifier =
-                PluginIdentifier.of(
-                        CollectionConstants.SEATUNNEL_PLUGIN,
-                        CollectionConstants.TRANSFORM_PLUGIN,
-                        transformConfig.getString(CollectionConstants.PLUGIN_NAME));
-        List<URL> pluginJarPaths =
-                transformPluginDiscovery.getPluginJarPaths(Lists.newArrayList(pluginIdentifier));
-        return pluginJarPaths;
-    }
-
-    private List<URL> getSinkPluginJarPaths(Config sinkConfig) {
-        SeaTunnelSinkPluginDiscovery sinkPluginDiscovery = new SeaTunnelSinkPluginDiscovery();
-        PluginIdentifier pluginIdentifier =
-                PluginIdentifier.of(
-                        CollectionConstants.SEATUNNEL_PLUGIN,
-                        CollectionConstants.SINK_PLUGIN,
-                        sinkConfig.getString(CollectionConstants.PLUGIN_NAME));
-        List<URL> pluginJarPaths =
-                sinkPluginDiscovery.getPluginJarAndDependencyPaths(
-                        Lists.newArrayList(pluginIdentifier));
-        return pluginJarPaths;
+    private List<URL> getPluginJarPaths(PluginType type, String factoryId) {
+        JobPluginClasspathHelper.ConnectorJars jars = connectorJars;
+        if (jars == null) {
+            jars = new JobPluginClasspathHelper.ConnectorJars();
+        }
+        return jars.forPlugin(type, factoryId);
     }
 
     private ChangeStreamTableSourceCheckpoint getSourceCheckpoint(

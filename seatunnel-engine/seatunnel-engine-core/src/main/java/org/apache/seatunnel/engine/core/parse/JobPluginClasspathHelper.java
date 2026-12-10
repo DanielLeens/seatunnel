@@ -27,6 +27,7 @@ import org.apache.seatunnel.common.constants.CollectionConstants;
 import org.apache.seatunnel.common.constants.PluginType;
 import org.apache.seatunnel.engine.common.exception.SeaTunnelEngineException;
 import org.apache.seatunnel.engine.common.loader.SeaTunnelChildFirstClassLoader;
+import org.apache.seatunnel.plugin.discovery.PluginDiscovery;
 import org.apache.seatunnel.plugin.discovery.seatunnel.SeaTunnelSinkPluginDiscovery;
 import org.apache.seatunnel.plugin.discovery.seatunnel.SeaTunnelSourcePluginDiscovery;
 import org.apache.seatunnel.plugin.discovery.seatunnel.SeaTunnelTransformPluginDiscovery;
@@ -36,7 +37,12 @@ import java.net.URL;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -85,37 +91,75 @@ public final class JobPluginClasspathHelper {
      */
     public static List<URL> connectorJarList(
             List<? extends Config> configs, PluginType type, List<URL> commonPluginJars) {
-        List<PluginIdentifier> factoryIds =
-                configs.stream()
-                        .map(ConfigParserUtil::getFactoryId)
-                        .map(
-                                factory ->
-                                        PluginIdentifier.of(
-                                                CollectionConstants.SEATUNNEL_PLUGIN,
-                                                type.getType(),
-                                                factory))
-                        .collect(Collectors.toList());
-        List<URL> jarPaths = new ArrayList<>();
-        switch (type) {
-            case SOURCE:
-                jarPaths.addAll(
-                        new SeaTunnelSourcePluginDiscovery()
-                                .getPluginJarAndDependencyPaths(factoryIds));
-                break;
-            case TRANSFORM:
-                jarPaths.addAll(
-                        new SeaTunnelTransformPluginDiscovery().getPluginJarPaths(factoryIds));
-                break;
-            case SINK:
-                jarPaths.addAll(
-                        new SeaTunnelSinkPluginDiscovery()
-                                .getPluginJarAndDependencyPaths(factoryIds));
-                break;
-            default:
+        return new ConnectorJars().forConfigs(configs, type, commonPluginJars);
+    }
+
+    /** Keeps class-loader and action JAR resolution consistent during one parse. */
+    static final class ConnectorJars {
+        private final Map<PluginType, PluginDiscovery<?>> discoveries =
+                new EnumMap<>(PluginType.class);
+        private final Map<PluginIdentifier, List<URL>> resolved = new HashMap<>();
+
+        List<URL> forConfigs(
+                List<? extends Config> configs, PluginType type, List<URL> commonPluginJars) {
+            List<String> factories =
+                    configs.stream()
+                            .map(ConfigParserUtil::getFactoryId)
+                            .collect(Collectors.toList());
+            if (type != PluginType.SOURCE
+                    && type != PluginType.SINK
+                    && type != PluginType.TRANSFORM) {
                 throw new IllegalArgumentException("Unsupported plugin type: " + type);
+            }
+            Stream<URL> urls =
+                    factories.stream()
+                            .flatMap(factory -> forPlugin(type, factory).stream())
+                            .distinct();
+            if (type != PluginType.TRANSFORM) {
+                urls = urls.sorted(Comparator.comparing(URL::toString));
+            }
+            List<URL> jarPaths = urls.collect(Collectors.toCollection(ArrayList::new));
+            jarPaths.addAll(commonPluginJars);
+            return jarPaths;
         }
-        jarPaths.addAll(commonPluginJars);
-        return jarPaths;
+
+        List<URL> forPlugin(PluginType type, String factory) {
+            PluginIdentifier identifier =
+                    PluginIdentifier.of(
+                            CollectionConstants.SEATUNNEL_PLUGIN, type.getType(), factory);
+            List<URL> jarPaths = resolved.get(identifier);
+            if (jarPaths == null) {
+                PluginDiscovery<?> discovery =
+                        discoveries.computeIfAbsent(type, ConnectorJars::discovery);
+                List<PluginIdentifier> identifiers = Collections.singletonList(identifier);
+                jarPaths =
+                        type == PluginType.TRANSFORM
+                                ? discovery.getPluginJarPaths(identifiers)
+                                : discovery.getPluginJarAndDependencyPaths(identifiers);
+                if (!jarPaths.isEmpty()
+                        && (type == PluginType.TRANSFORM
+                                || !discovery.getPluginJarPaths(identifiers).isEmpty())) {
+                    resolved.put(identifier, jarPaths);
+                } else {
+                    // A later lookup can retry discovery after a missing or unreadable JAR.
+                    discoveries.remove(type);
+                }
+            }
+            return jarPaths;
+        }
+
+        private static PluginDiscovery<?> discovery(PluginType type) {
+            switch (type) {
+                case SOURCE:
+                    return new SeaTunnelSourcePluginDiscovery();
+                case TRANSFORM:
+                    return new SeaTunnelTransformPluginDiscovery();
+                case SINK:
+                    return new SeaTunnelSinkPluginDiscovery();
+                default:
+                    throw new IllegalArgumentException("Unsupported plugin type: " + type);
+            }
+        }
     }
 
     /**
