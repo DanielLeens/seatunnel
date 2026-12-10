@@ -348,6 +348,8 @@ def run_job(variant, rows, stage, batch_size=BATCH_SIZE, csv_mode=False, direct=
     if collect_phases:
         receipt["submission"] = "zeta_rest" if use_rest else "zeta_cli"
         receipt.update(submission_phases(fresh_server_log, started_at, elapsed))
+        if not use_rest:
+            receipt.update(cli_details(log, started_at, receipt["until_running_s"]))
     print(json.dumps(receipt), flush=True)
     with (ROOT / "results.jsonl").open("a") as output:
         output.write(json.dumps(receipt) + "\n")
@@ -377,6 +379,37 @@ def submission_phases(log, started_at, elapsed):
         "running_to_finished_s": round(finished[0] - running[0], 4),
         "after_finished_s": round(max(0, started_at + elapsed - finished[0]), 4),
     }
+
+
+def cli_details(log, started_at, until_running):
+    expected = (
+        "java_exec", "main", "connect_begin", "connect_end", "prepare_begin", "discovery_begin",
+        "source_begin", "source_end", "sink_begin", "sink_end", "prepare_end",
+        "encode_begin", "rpc_begin", "rpc_end",
+    )
+    marks = re.findall(r"^BENCH_CLI (\w+) (\d+)$", log, re.MULTILINE)
+    if tuple(name for name, _ in marks) != expected:
+        raise RuntimeError(f"Unexpected CLI timestamp sequence: {[name for name, _ in marks]}")
+    times = {name: int(timestamp) for name, timestamp in marks}
+    if list(times.values()) != sorted(times.values()):
+        raise RuntimeError("The CLI wall clock moved backwards")
+    phases = {
+        "jvm_to_main_ms": ("java_exec", "main"),
+        "main_to_connect_ms": ("main", "connect_begin"),
+        "connect_ms": ("connect_begin", "connect_end"),
+        "connect_to_prepare_ms": ("connect_end", "prepare_begin"),
+        "prepare_ms": ("prepare_begin", "prepare_end"),
+        "discovery_and_classloader_ms": ("discovery_begin", "source_begin"),
+        "source_prepare_ms": ("source_begin", "source_end"),
+        "sink_prepare_ms": ("sink_begin", "sink_end"),
+        "logical_dag_serialization_ms": ("prepare_end", "encode_begin"),
+        "request_encoding_ms": ("encode_begin", "rpc_begin"),
+        "submit_rpc_ms": ("rpc_begin", "rpc_end"),
+    }
+    details = {key: times[end] - times[begin] for key, (begin, end) in phases.items()}
+    details["shell_launcher_ms"] = round(times["java_exec"] - 1000 * started_at)
+    details["rpc_return_to_running_ms"] = round(1000 * (started_at + until_running) - times["rpc_end"])
+    return details
 
 
 def report_recording(variant, recording, client_log):

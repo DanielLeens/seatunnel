@@ -20,7 +20,7 @@
 name: Fork connector ingestion benchmark
 on:
   push:
-    branches: ['codex-doris-cli-diagnose-20261209']
+    branches: ['codex-doris-cli-detail-20261210']
 permissions:
   contents: read
 jobs:
@@ -70,6 +70,7 @@ jobs:
           gh pr diff 13678 --repo apache/seatunnel > "$RUNNER_TEMP/jdbc-reader.patch"
           test "$(gh api repos/apache/seatunnel/pulls/13678 --jq .head.sha)" = 81b2b7cbaa510a5bd3a981116937c5b58f488bcb
           git apply --include='seatunnel-connectors-v2/connector-jdbc/src/main/java/*' "$RUNNER_TEMP/jdbc-reader.patch"
+          python3 tools/benchmarks/connector-bulk/instrument-cli.py
           ./mvnw -B -q -nsu -Dmaven.gitcommitid.skip=true -DskipTests -Dskip.ui=true \
             -Dlicense.skipAddThirdParty=true -Dskip.spotless=true \
             -pl :seatunnel-starter,:connector-jdbc,:"$module" -am package
@@ -91,7 +92,7 @@ jobs:
           do
             curl -fsSL --retry 4 "https://repo.maven.apache.org/maven2/$artifact" -o "$root/lib/${artifact##*/}"
           done
-      - name: Compare CLI and REST submission to the same Zeta cluster
+      - name: Measure CLI startup, job preparation, and submission on the same Zeta cluster
         run: python3 tools/benchmarks/connector-bulk/run.py "$CONNECTOR" "$RUNNER_TEMP/connector-bulk/reference" submission_phases
       - name: Publish reconciled timings
         if: always()
