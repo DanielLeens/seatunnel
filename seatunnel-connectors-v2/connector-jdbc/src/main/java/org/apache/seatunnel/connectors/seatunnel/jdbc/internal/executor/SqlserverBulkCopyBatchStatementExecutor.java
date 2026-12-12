@@ -33,12 +33,16 @@ import java.sql.Types;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * Executes insert-only bulk copies within the connection transaction owned by the JDBC writer.
@@ -47,6 +51,11 @@ import java.util.stream.Collectors;
  */
 public class SqlserverBulkCopyBatchStatementExecutor
         implements JdbcBatchStatementExecutor<SeaTunnelRow> {
+    private static final int SQL_SERVER_DATETIMEOFFSET = -155;
+    private static final int DATETIMEOFFSET_TEXT_LENGTH = 36;
+    private static final DateTimeFormatter DATETIMEOFFSET_TEXT =
+            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSSSSS xxx", Locale.ROOT);
+
     private final String schemaTableName;
     private final List<Column> columns;
     private final List<Object[]> buffer = new ArrayList<>();
@@ -74,7 +83,7 @@ public class SqlserverBulkCopyBatchStatementExecutor
     /**
      * Buffers an INSERT after adapting SeaTunnel local temporal values to JDBC value types.
      *
-     * <p>OffsetDateTime values remain buffered until the driver adapts them.
+     * <p>OffsetDateTime values remain buffered until the current destination metadata is applied.
      */
     @Override
     public void addToBatch(SeaTunnelRow record) throws SQLException {
@@ -145,8 +154,9 @@ public class SqlserverBulkCopyBatchStatementExecutor
     /**
      * Copies selected destination metadata before closing the discovery statement and result set.
      *
-     * <p>Precision and scale remain destination-owned. Other offset targets retain JDBC 4.2
-     * metadata.
+     * <p>Other offset targets retain JDBC 4.2 metadata. DATETIMEOFFSET uses a text source so SQL
+     * Server can apply the target scale without the driver's hybrid calendar or intermediate
+     * rounding.
      */
     private List<ColumnMetadata> readColumnMetadata() throws SQLException {
         String selectedColumns =
@@ -159,16 +169,23 @@ public class SqlserverBulkCopyBatchStatementExecutor
             ResultSetMetaData sourceMetadata = result.getMetaData();
             List<ColumnMetadata> snapshots = new ArrayList<>(columns.size());
             for (int index = 1; index <= columns.size(); index++) {
+                int targetType = sourceMetadata.getColumnType(index);
+                int sourceType = targetType;
+                boolean offsetInput =
+                        columns.get(index - 1).getDataType().getSqlType() == SqlType.TIMESTAMP_TZ;
+                boolean offsetAsText = offsetInput && targetType == SQL_SERVER_DATETIMEOFFSET;
+                if (offsetInput) {
+                    sourceType = offsetAsText ? Types.VARCHAR : Types.TIMESTAMP_WITH_TIMEZONE;
+                }
                 snapshots.add(
                         new ColumnMetadata(
                                 sourceMetadata.getColumnName(index),
-                                columns.get(index - 1).getDataType().getSqlType()
-                                                        == SqlType.TIMESTAMP_TZ
-                                                && sourceMetadata.getColumnType(index) != -155
-                                        ? Types.TIMESTAMP_WITH_TIMEZONE
-                                        : sourceMetadata.getColumnType(index),
-                                sourceMetadata.getPrecision(index),
-                                sourceMetadata.getScale(index)));
+                                sourceType,
+                                offsetAsText
+                                        ? DATETIMEOFFSET_TEXT_LENGTH
+                                        : sourceMetadata.getPrecision(index),
+                                offsetAsText ? 0 : sourceMetadata.getScale(index),
+                                offsetAsText));
             }
             return snapshots;
         }
@@ -188,12 +205,15 @@ public class SqlserverBulkCopyBatchStatementExecutor
         private final int type;
         private final int precision;
         private final int scale;
+        private final boolean offsetAsText;
 
-        private ColumnMetadata(String name, int type, int precision, int scale) {
+        private ColumnMetadata(
+                String name, int type, int precision, int scale, boolean offsetAsText) {
             this.name = name;
             this.type = type;
             this.precision = precision;
             this.scale = scale;
+            this.offsetAsText = offsetAsText;
         }
     }
 
@@ -205,11 +225,16 @@ public class SqlserverBulkCopyBatchStatementExecutor
     static class MemoryBulkData implements SqlserverBulkCopyProxy.BulkData {
         private final List<ColumnMetadata> metadata;
         private final Iterator<Object[]> iterator;
+        private final int[] offsetColumns;
         private Object[] current;
 
         MemoryBulkData(List<ColumnMetadata> metadata, List<Object[]> rows) {
             this.metadata = metadata;
             this.iterator = rows.iterator();
+            this.offsetColumns =
+                    IntStream.range(0, metadata.size())
+                            .filter(index -> metadata.get(index).offsetAsText)
+                            .toArray();
         }
 
         @Override
@@ -222,8 +247,25 @@ public class SqlserverBulkCopyBatchStatementExecutor
         }
 
         @Override
-        public Object[] getRowData() {
-            return current;
+        public Object[] getRowData() throws SQLException {
+            Object[] values = current;
+            for (int index : offsetColumns) {
+                if (current[index] instanceof OffsetDateTime) {
+                    OffsetDateTime value = (OffsetDateTime) current[index];
+                    int offsetSeconds = value.getOffset().getTotalSeconds();
+                    if (offsetSeconds % 60 != 0 || Math.abs(offsetSeconds) > 14 * 60 * 60) {
+                        throw new SQLException(
+                                "SQL Server datetimeoffset requires a whole-minute offset within 14 hours",
+                                "22007");
+                    }
+                    // The buffered values remain available for retry with freshly read metadata.
+                    if (values == current) {
+                        values = current.clone();
+                    }
+                    values[index] = DATETIMEOFFSET_TEXT.format(value);
+                }
+            }
+            return values;
         }
 
         @Override

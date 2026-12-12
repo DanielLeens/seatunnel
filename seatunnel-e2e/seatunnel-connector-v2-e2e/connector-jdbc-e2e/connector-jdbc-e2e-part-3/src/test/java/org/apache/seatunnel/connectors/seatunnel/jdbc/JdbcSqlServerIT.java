@@ -21,11 +21,14 @@ import org.apache.seatunnel.shade.com.google.common.collect.Lists;
 import org.apache.seatunnel.shade.org.apache.commons.lang3.tuple.Pair;
 
 import org.apache.seatunnel.api.table.catalog.CatalogTable;
+import org.apache.seatunnel.api.table.catalog.PhysicalColumn;
 import org.apache.seatunnel.api.table.catalog.TablePath;
+import org.apache.seatunnel.api.table.type.BasicType;
 import org.apache.seatunnel.api.table.type.SeaTunnelRow;
 import org.apache.seatunnel.common.exception.SeaTunnelRuntimeException;
 import org.apache.seatunnel.connectors.seatunnel.jdbc.catalog.sqlserver.SqlServerCatalog;
 import org.apache.seatunnel.connectors.seatunnel.jdbc.catalog.sqlserver.SqlServerURLParser;
+import org.apache.seatunnel.connectors.seatunnel.jdbc.internal.executor.SqlserverBulkCopyBatchStatementExecutor;
 import org.apache.seatunnel.e2e.common.TestSuiteBase;
 import org.apache.seatunnel.e2e.common.container.TestContainer;
 
@@ -204,6 +207,72 @@ public class JdbcSqlServerIT extends AbstractJdbcIT {
         } catch (Exception e) {
             throw new SeaTunnelRuntimeException(
                     JdbcITErrorCode.CREATE_TABLE_FAILED, "Fail to execute sql " + sql, e);
+        }
+    }
+
+    @Test
+    void testBulkCopyStoresHistoricalOffsetsAndRoundsAtDestinationScale() throws SQLException {
+        String table = "dbo.offset_bulk_" + UUID.randomUUID().toString().replace("-", "");
+        try (Statement statement = connection.createStatement()) {
+            statement.executeUpdate(
+                    "CREATE TABLE "
+                            + table
+                            + " (id INT NOT NULL, coarse DATETIMEOFFSET(3), precise DATETIMEOFFSET(7))");
+            connection.commit();
+            try {
+                SqlserverBulkCopyBatchStatementExecutor executor =
+                        new SqlserverBulkCopyBatchStatementExecutor(
+                                table,
+                                List.of(
+                                        PhysicalColumn.of(
+                                                "id", BasicType.INT_TYPE, 0L, false, null, null),
+                                        PhysicalColumn.of(
+                                                "coarse",
+                                                BasicType.OFFSET_DATE_TIME_TYPE,
+                                                34L,
+                                                true,
+                                                null,
+                                                null),
+                                        PhysicalColumn.of(
+                                                "precise",
+                                                BasicType.OFFSET_DATE_TIME_TYPE,
+                                                34L,
+                                                true,
+                                                null,
+                                                null)));
+                executor.prepareStatements(connection);
+                OffsetDateTime historical = OffsetDateTime.parse("1582-10-10T14:30:01.0000001Z");
+                OffsetDateTime rounding =
+                        OffsetDateTime.parse("2026-01-02T03:04:05.123499960+05:45");
+                executor.addToBatch(new SeaTunnelRow(new Object[] {1, historical, historical}));
+                executor.addToBatch(new SeaTunnelRow(new Object[] {2, rounding, rounding}));
+                executor.addToBatch(new SeaTunnelRow(new Object[] {3, null, null}));
+                executor.executeBatch();
+                connection.commit();
+
+                try (ResultSet rows =
+                        statement.executeQuery(
+                                "SELECT CAST(coarse AS VARCHAR(40)), CAST(precise AS VARCHAR(40)) FROM "
+                                        + table
+                                        + " ORDER BY id")) {
+                    Assertions.assertTrue(rows.next());
+                    Assertions.assertEquals("1582-10-10 14:30:01.000 +00:00", rows.getString(1));
+                    Assertions.assertEquals(
+                            "1582-10-10 14:30:01.0000001 +00:00", rows.getString(2));
+                    Assertions.assertTrue(rows.next());
+                    Assertions.assertEquals("2026-01-02 03:04:05.123 +05:45", rows.getString(1));
+                    Assertions.assertEquals(
+                            "2026-01-02 03:04:05.1235000 +05:45", rows.getString(2));
+                    Assertions.assertTrue(rows.next());
+                    Assertions.assertNull(rows.getString(1));
+                    Assertions.assertNull(rows.getString(2));
+                    Assertions.assertFalse(rows.next());
+                }
+            } finally {
+                connection.rollback();
+                statement.executeUpdate("DROP TABLE " + table);
+                connection.commit();
+            }
         }
     }
 
